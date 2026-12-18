@@ -1,6 +1,7 @@
 //! One-shot, sequential fleet checks.
 
-use sentinel_core::adapters::SorobanRpcClient;
+use std::time::Duration;
+
 use sentinel_core::domain::RiskLevel;
 use sentinel_core::error::SentinelError;
 use sentinel_core::usecases::ScanContractUseCase;
@@ -8,6 +9,7 @@ use serde::Serialize;
 
 use crate::args::CheckArgs;
 use crate::commands::{
+    build_reader_with_fallbacks, validate_circuit_breaker_args, validate_fallback_rpc_urls,
     EXIT_CRITICAL_OR_ARCHIVED, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
 };
 use crate::config::load_manifest;
@@ -64,6 +66,25 @@ pub async fn run_check(args: CheckArgs) -> i32 {
             return EXIT_INVALID_ARGS;
         }
     };
+
+    // Validate circuit-breaker arguments before loading the manifest.
+    let cb_config = match validate_circuit_breaker_args(
+        args.scan.circuit_breaker_threshold,
+        args.scan.circuit_breaker_cooldown,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
+    // Validate CLI fallback URLs before any network activity.
+    if let Err(err) = validate_fallback_rpc_urls(&args.scan.fallback_rpc_urls) {
+        eprintln!("Error: {err}");
+        return EXIT_INVALID_ARGS;
+    }
+
     let fleet = match load_manifest(&args.config, rpc_env.as_deref()) {
         Ok(fleet) => fleet,
         Err(error) => {
@@ -71,7 +92,25 @@ pub async fn run_check(args: CheckArgs) -> i32 {
             return EXIT_INVALID_ARGS;
         }
     };
-    let scan = ScanContractUseCase::new(SorobanRpcClient::new(fleet.rpc_url));
+
+    // Merge fallback URLs: CLI arguments take precedence over manifest defaults.
+    // When CLI fallbacks are provided they replace manifest defaults; when absent
+    // the manifest defaults are used. This follows the existing precedence where
+    // an explicit CLI --rpc-url overrides defaults.rpc_url in the manifest.
+    let effective_fallbacks: Vec<String> = if !args.scan.fallback_rpc_urls.is_empty() {
+        args.scan.fallback_rpc_urls.clone()
+    } else {
+        fleet.fallback_rpc_urls.clone()
+    };
+
+    let reader = build_reader_with_fallbacks(
+        fleet.rpc_url,
+        &effective_fallbacks,
+        Duration::from_secs(10),
+        None,
+        cb_config,
+    );
+    let scan = ScanContractUseCase::new(reader);
     let json = args.format == "json";
     let mut overall = FleetReport {
         contracts: Vec::with_capacity(fleet.contracts.len()),
@@ -120,6 +159,12 @@ pub async fn run_check(args: CheckArgs) -> i32 {
                     }
                     SentinelError::SerializationError(_) => {
                         "RPC response could not be decoded".to_owned()
+                    }
+                    SentinelError::CircuitBreakerOpen { cooldown_secs } => {
+                        format!(
+                            "RPC requests are paused — circuit breaker is open after repeated \
+                             failures. Probe permitted after {cooldown_secs}s cooldown."
+                        )
                     }
                     _ => "Contract scan failed".to_owned(),
                 };

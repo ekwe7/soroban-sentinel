@@ -396,6 +396,12 @@ pub struct ScanArgs {
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
 
+    /// Additional Soroban RPC fallback endpoint (repeatable). When one or more
+    /// fallback endpoints are provided, `FailoverLedgerReader` is used and the
+    /// primary endpoint and all fallbacks are tried in priority order.
+    #[arg(long = "fallback-rpc-url", value_name = "URL")]
+    pub fallback_rpc_urls: Vec<String>,
+
     /// Target Stellar network: "testnet", "mainnet", "futurenet", or "local"
     #[arg(long, default_value = "testnet", value_name = "NETWORK")]
     pub network: String,
@@ -481,6 +487,31 @@ pub struct ScanArgs {
     #[arg(long = "alert-min-level", default_value = "warn", value_parser = ["warn", "critical"])]
     pub alert_min_level: String,
 
+    /// HMAC-SHA256 signing secret for outgoing webhook requests
+    ///
+    /// When set, every alert request includes X-Sentinel-Timestamp and
+    /// X-Sentinel-Signature headers.  Receiving endpoints can verify the
+    /// signature independently with the same secret.
+    #[arg(
+        long = "webhook-secret",
+        env = "SENTINEL_WEBHOOK_SECRET",
+        value_name = "SECRET",
+        hide_env_values = true
+    )]
+    pub webhook_secret: Option<String>,
+
+    /// Bearer token for outgoing webhook requests
+    ///
+    /// When set, every alert request includes an Authorization: Bearer <token>
+    /// header.
+    #[arg(
+        long = "webhook-bearer-token",
+        env = "SENTINEL_WEBHOOK_BEARER_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
+    pub webhook_bearer_token: Option<String>,
+
     /// Replay an offline .sentinel-snap ledger snapshot instead of querying RPC
     #[arg(long = "snapshot", value_name = "PATH")]
     pub snapshot: Option<String>,
@@ -492,6 +523,25 @@ pub struct ScanArgs {
     /// Target maintenance horizon in days used by recommendations.
     #[arg(long, default_value_t = 30, value_name = "DAYS")]
     pub target_days: u32,
+
+    /// Number of consecutive RPC failures that trip the circuit breaker open.
+    ///
+    /// When omitted, circuit-breaker protection is disabled. When supplied,
+    /// the CLI wraps the RPC client in a circuit breaker that blocks additional
+    /// requests while the circuit is open and allows a probe after the cooldown.
+    #[arg(long = "circuit-breaker-threshold", value_name = "N")]
+    pub circuit_breaker_threshold: Option<u32>,
+
+    /// Seconds the circuit breaker stays open before allowing a half-open probe.
+    ///
+    /// Only meaningful when --circuit-breaker-threshold is set.
+    /// Defaults to 30 seconds.
+    #[arg(
+        long = "circuit-breaker-cooldown",
+        value_name = "SECS",
+        default_value_t = 30
+    )]
+    pub circuit_breaker_cooldown: u64,
 }
 
 /// Command-line arguments for `sentinel prune-plan`.
@@ -676,6 +726,29 @@ pub struct RestoreArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+
+    /// Maximum total fee in stroops; required when --submit is used.
+    #[arg(long, value_name = "STROOPS")]
+    pub max_fee: Option<u64>,
+
+    /// Sign and submit the restoration transaction to the network.
+    ///
+    /// Requires the SENTINEL_SECRET_KEY environment variable and --max-fee.
+    /// Before submitting, the multisig pre-flight guard verifies that the
+    /// signing key carries sufficient weight to satisfy the account's medium
+    /// threshold.
+    #[arg(long)]
+    pub submit: bool,
+
+    /// Skip the multisig pre-flight safety check.
+    ///
+    /// By default, before submitting a transaction the CLI verifies that the
+    /// signing key's weight meets the source account's medium threshold.
+    /// Supply this flag to bypass that check and allow the existing signing
+    /// and submission flow to proceed regardless.  Has no effect when
+    /// --submit is omitted (warnings are still emitted in XDR/build mode).
+    #[arg(long = "skip-multisig-check")]
+    pub skip_multisig_check: bool,
 }
 
 /// Command-line arguments for a one-shot manifest check.
@@ -712,6 +785,10 @@ pub struct CheckArgs {
 pub struct StorageScanOptions {
     #[arg(long, env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+    /// Additional Soroban RPC fallback endpoint (repeatable). When one or more
+    /// fallback endpoints are provided, `FailoverLedgerReader` is used.
+    #[arg(long = "fallback-rpc-url", value_name = "URL")]
+    pub fallback_rpc_urls: Vec<String>,
     #[arg(long, default_value = "testnet")]
     pub network: String,
     #[arg(long = "key")]
@@ -724,6 +801,23 @@ pub struct StorageScanOptions {
     pub warning_threshold: u32,
     #[arg(long)]
     pub critical_threshold: Option<u32>,
+
+    /// Number of consecutive RPC failures that trip the circuit breaker open.
+    ///
+    /// When omitted, circuit-breaker protection is disabled.
+    #[arg(long = "circuit-breaker-threshold", value_name = "N")]
+    pub circuit_breaker_threshold: Option<u32>,
+
+    /// Seconds the circuit breaker stays open before allowing a half-open probe.
+    ///
+    /// Only meaningful when --circuit-breaker-threshold is set.
+    /// Defaults to 30 seconds.
+    #[arg(
+        long = "circuit-breaker-cooldown",
+        value_name = "SECS",
+        default_value_t = 30
+    )]
+    pub circuit_breaker_cooldown: u64,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -826,6 +920,16 @@ pub struct BumpArgs {
     /// Network passphrase required when a custom RPC URL is used.
     #[arg(long, value_name = "PASSPHRASE")]
     pub network_passphrase: Option<String>,
+
+    /// Skip the multisig pre-flight safety check.
+    ///
+    /// By default, before submitting a transaction the CLI verifies that the
+    /// signing key's weight meets the source account's medium threshold.
+    /// Supply this flag to bypass that check and allow the existing signing
+    /// and submission flow to proceed regardless.  Has no effect when
+    /// --submit is omitted (warnings are still emitted in XDR/build mode).
+    #[arg(long = "skip-multisig-check")]
+    pub skip_multisig_check: bool,
 }
 
 /// Command-line arguments for `sentinel network`.
@@ -1019,6 +1123,9 @@ mod tests {
                 assert_eq!(restore.network, "testnet");
                 assert_eq!(restore.format, "text");
                 assert!(restore.rpc_url.is_none());
+                assert!(!restore.submit);
+                assert!(restore.max_fee.is_none());
+                assert!(!restore.skip_multisig_check);
             }
             _ => panic!("expected restore command"),
         }
@@ -1041,6 +1148,7 @@ mod tests {
             "mainnet",
             "--format",
             "json",
+            "--skip-multisig-check",
         ]);
         match custom.command {
             Commands::Restore(restore) => {
@@ -1050,6 +1158,70 @@ mod tests {
                 assert_eq!(restore.base_fee, 200);
                 assert_eq!(restore.network, "mainnet");
                 assert_eq!(restore.format, "json");
+                assert!(restore.skip_multisig_check);
+            }
+            _ => panic!("expected restore command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_bump_skip_multisig_check() {
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let source = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+        let defaults = Cli::parse_from([
+            "sentinel",
+            "bump",
+            contract,
+            "--extend-to",
+            "100000",
+            "--source-account",
+            source,
+        ]);
+        match defaults.command {
+            Commands::Bump(bump) => {
+                assert!(!bump.skip_multisig_check);
+                assert!(!bump.submit);
+            }
+            _ => panic!("expected bump command"),
+        }
+
+        let with_flag = Cli::parse_from([
+            "sentinel",
+            "bump",
+            contract,
+            "--extend-to",
+            "100000",
+            "--source-account",
+            source,
+            "--skip-multisig-check",
+        ]);
+        match with_flag.command {
+            Commands::Bump(bump) => {
+                assert!(bump.skip_multisig_check);
+            }
+            _ => panic!("expected bump command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_restore_submit_and_max_fee() {
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let source = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+        let args = Cli::parse_from([
+            "sentinel",
+            "restore",
+            contract,
+            "--source-account",
+            source,
+            "--submit",
+            "--max-fee",
+            "5000000",
+        ]);
+        match args.command {
+            Commands::Restore(restore) => {
+                assert!(restore.submit);
+                assert_eq!(restore.max_fee, Some(5_000_000));
+                assert!(!restore.skip_multisig_check);
             }
             _ => panic!("expected restore command"),
         }

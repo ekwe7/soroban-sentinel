@@ -13,6 +13,7 @@ pub mod generate_docker;
 pub mod init;
 pub mod key_diff;
 pub mod keys;
+pub mod multisig_preflight;
 pub mod network;
 pub mod prune_plan;
 pub mod restore;
@@ -40,7 +41,8 @@ pub use prune_plan::run_prune_plan;
 pub use restore::run_restore;
 
 pub use scan::{
-    resolve_rpc_url, resolve_threshold_config, run_scan, EXIT_CRITICAL_OR_ARCHIVED,
+    build_reader_with_fallbacks, build_rpc_reader, resolve_rpc_url, resolve_threshold_config,
+    run_scan, validate_circuit_breaker_args, validate_fallback_rpc_urls, EXIT_CRITICAL_OR_ARCHIVED,
     EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
 };
 pub mod doctor;

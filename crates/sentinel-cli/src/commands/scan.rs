@@ -8,16 +8,21 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use sentinel_core::adapters::{validate_rpc_url, SorobanRpcClient};
+use sentinel_core::adapters::{
+    validate_rpc_url, CircuitBreakerConfig, CircuitBreakerReader, MultiRpcFailoverReader,
+    SorobanRpcClient,
+};
 use sentinel_core::domain::compare::{compare_reports, BaselineSnapshot, MAX_BASELINE_FILE_BYTES};
 use sentinel_core::domain::{
     build_recommendation_plan, shell_quote, validate_sample_window, RecommendationAction,
     RiskLevel, ThresholdConfig, DEFAULT_CRITICAL_LEDGERS,
 };
 use sentinel_core::error::SentinelError;
+use sentinel_core::ports::reader::LedgerReader;
 use sentinel_core::usecases::{fetch_network_limits, ScanContractUseCase, ScanRequest, TTLReport};
-use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier, WebhookAlertNotifier};
+use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier};
 
+use crate::alerts::webhook_auth::{build_notifier, WebhookAuthConfig, WebhookSigner};
 use crate::args::ScanArgs;
 #[cfg(feature = "parquet")]
 use crate::formatters::render_parquet;
@@ -25,6 +30,7 @@ use crate::formatters::{
     render_csv, render_html, render_json_with_diff, render_markdown, render_ndjson,
     render_pushgateway, render_sarif, render_text_with_diff_and_options,
 };
+use zeroize;
 
 /// Exit code: All evaluated storage entries have status OK.
 pub const EXIT_OK: i32 = 0;
@@ -133,10 +139,101 @@ pub fn load_and_validate_baseline(
     Ok(snapshot)
 }
 
+/// Validates and builds a circuit-breaker configuration from raw CLI values.
+///
+/// Returns `Err` with an actionable message when the values are invalid.
+pub fn validate_circuit_breaker_args(
+    threshold: Option<u32>,
+    cooldown: u64,
+) -> Result<Option<CircuitBreakerConfig>, String> {
+    let Some(threshold) = threshold else {
+        return Ok(None);
+    };
+    if threshold == 0 {
+        return Err("--circuit-breaker-threshold must be at least 1 (0 would open the circuit immediately on every request)".to_string());
+    }
+    if cooldown == 0 {
+        return Err("--circuit-breaker-cooldown must be at least 1 second when the circuit breaker is enabled".to_string());
+    }
+    Ok(Some(CircuitBreakerConfig::new(
+        threshold,
+        Duration::from_secs(cooldown),
+    )))
+}
+
+/// Constructs a boxed [`LedgerReader`] from a base [`SorobanRpcClient`], optionally
+/// wrapping it in a [`CircuitBreakerReader`] when a configuration is provided.
+///
+/// This is the single construction path shared by `scan`, `watch`, and `check`.
+pub fn build_rpc_reader(
+    client: SorobanRpcClient,
+    cb_config: Option<CircuitBreakerConfig>,
+) -> Box<dyn LedgerReader> {
+    match cb_config {
+        None => Box::new(client),
+        Some(config) => Box::new(CircuitBreakerReader::with_config(client, config)),
+    }
+}
+
+/// Validates every URL in `fallback_rpc_urls`.
+///
+/// Returns `Err` with an actionable message on the first invalid URL.
+/// No network request is made.
+pub fn validate_fallback_rpc_urls(urls: &[String]) -> Result<(), String> {
+    for url in urls {
+        validate_rpc_url(url)
+            .map_err(|error| format!("--fallback-rpc-url '{}': {}", url, error))?;
+    }
+    Ok(())
+}
+
+/// Constructs a boxed [`LedgerReader`] from a primary client and optional
+/// fallback URLs.
+///
+/// - Zero fallbacks: returns the primary client wrapped in an optional circuit
+///   breaker, identical to the existing single-endpoint path.
+/// - One or more fallbacks: constructs a [`MultiRpcFailoverReader`] using
+///   all endpoints in declaration order. The circuit-breaker wrapper is not
+///   applied in this path because [`MultiRpcFailoverReader`] provides its own
+///   health-aware failover.
+pub fn build_reader_with_fallbacks(
+    primary_url: String,
+    fallback_urls: &[String],
+    rpc_timeout: Duration,
+    rpc_max_retries: Option<u32>,
+    cb_config: Option<CircuitBreakerConfig>,
+) -> Box<dyn LedgerReader> {
+    if fallback_urls.is_empty() {
+        let mut client = SorobanRpcClient::new_with_timeout(primary_url, rpc_timeout);
+        if let Some(retries) = rpc_max_retries {
+            let mut policy = client.retry_policy().clone();
+            policy.max_retries = retries;
+            client = client.with_retry_policy(policy);
+        }
+        return build_rpc_reader(client, cb_config);
+    }
+
+    let mut all_clients: Vec<SorobanRpcClient> = std::iter::once(primary_url)
+        .chain(fallback_urls.iter().cloned())
+        .map(|url| {
+            let mut client = SorobanRpcClient::new_with_timeout(url, rpc_timeout);
+            if let Some(retries) = rpc_max_retries {
+                let mut policy = client.retry_policy().clone();
+                policy.max_retries = retries;
+                client = client.with_retry_policy(policy);
+            }
+            client
+        })
+        .collect();
+    // Dedup consecutive identical URLs to avoid redundant failover entries.
+    all_clients.dedup_by(|a, b| a.rpc_url() == b.rpc_url());
+    Box::new(MultiRpcFailoverReader::new(all_clients))
+}
+
 /// Executes the contract scan command and returns the appropriate UNIX exit code.
 pub(super) fn prepare_scan(
     args: &ScanArgs,
-) -> Result<(ScanContractUseCase<SorobanRpcClient>, ScanRequest), String> {
+) -> Result<(ScanContractUseCase<Box<dyn LedgerReader>>, ScanRequest), String> {
     if args
         .rpc_timeout
         .is_some_and(|timeout| !(1..=120).contains(&timeout))
@@ -161,17 +258,21 @@ pub(super) fn prepare_scan(
             args.ledger_seconds.unwrap_or_default()
         ));
     }
+    let cb_config = validate_circuit_breaker_args(
+        args.circuit_breaker_threshold,
+        args.circuit_breaker_cooldown,
+    )?;
+    validate_fallback_rpc_urls(&args.fallback_rpc_urls)?;
     let url = resolve_rpc_url(&args.network, args.rpc_url.as_deref())?;
     let thresholds = resolve_threshold_config(args.threshold, args.critical_threshold)?;
-    let mut client = SorobanRpcClient::new_with_timeout(
+    let rpc_timeout = Duration::from_secs(args.rpc_timeout.unwrap_or(10));
+    let reader = build_reader_with_fallbacks(
         url,
-        Duration::from_secs(args.rpc_timeout.unwrap_or(10)),
+        &args.fallback_rpc_urls,
+        rpc_timeout,
+        args.rpc_max_retries,
+        cb_config,
     );
-    if let Some(retries) = args.rpc_max_retries {
-        let mut policy = client.retry_policy().clone();
-        policy.max_retries = retries;
-        client = client.with_retry_policy(policy);
-    }
     let request = ScanRequest::new(&args.contract_id)
         .with_network(&args.network)
         .with_threshold_config(thresholds)
@@ -179,7 +280,7 @@ pub(super) fn prepare_scan(
         .with_persistent_xdr_keys(args.key_xdr.clone())
         .with_persistent_key_exprs(args.key_expr.clone())
         .with_ledger_seconds(args.ledger_seconds);
-    Ok((ScanContractUseCase::new(client), request))
+    Ok((ScanContractUseCase::new(reader), request))
 }
 
 /// Verifies that `--output` points to a writable file location without
@@ -440,6 +541,24 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
         return EXIT_INVALID_ARGS;
     }
 
+    // Validate circuit-breaker arguments before making any RPC calls.
+    let cb_config = match validate_circuit_breaker_args(
+        args.circuit_breaker_threshold,
+        args.circuit_breaker_cooldown,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Error: {}", err);
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
+    // Validate all fallback URLs before any network requests.
+    if let Err(err) = validate_fallback_rpc_urls(&args.fallback_rpc_urls) {
+        eprintln!("Error: {}", err);
+        return EXIT_INVALID_ARGS;
+    }
+
     let baseline_snapshot = if let Some(ref path) = args.baseline {
         match load_and_validate_baseline(path, &args.contract_id, &args.network) {
             Ok(s) => Some(s),
@@ -507,14 +626,17 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
             }
         };
         let rpc_timeout = Duration::from_secs(args.rpc_timeout.unwrap_or(10));
-        let mut rpc_client = SorobanRpcClient::new_with_timeout(rpc_url.clone(), rpc_timeout);
-        if let Some(retries) = args.rpc_max_retries {
-            let mut policy = rpc_client.retry_policy().clone();
-            policy.max_retries = retries;
-            rpc_client = rpc_client.with_retry_policy(policy);
-        }
-        let network_reader = rpc_client.clone();
-        match ScanContractUseCase::new(rpc_client).execute(request).await {
+        // Keep a bare SorobanRpcClient for the network-limits query used by
+        // --recommend, which needs an owned client independent of the reader.
+        let network_reader = SorobanRpcClient::new_with_timeout(rpc_url.clone(), rpc_timeout);
+        let reader = build_reader_with_fallbacks(
+            rpc_url.clone(),
+            &args.fallback_rpc_urls,
+            rpc_timeout,
+            args.rpc_max_retries,
+            cb_config,
+        );
+        match ScanContractUseCase::new(reader).execute(request).await {
             Ok(report) => (report, Some(network_reader), rpc_url),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -525,7 +647,8 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
                     | SentinelError::InvalidRpcUrl(_) => EXIT_INVALID_ARGS,
                     SentinelError::RpcConnectionTimeout(_)
                     | SentinelError::RpcResponseError { .. }
-                    | SentinelError::SerializationError(_) => EXIT_RPC_FAILURE,
+                    | SentinelError::SerializationError(_)
+                    | SentinelError::CircuitBreakerOpen { .. } => EXIT_RPC_FAILURE,
                     _ => EXIT_INVALID_ARGS,
                 };
             }
@@ -533,7 +656,17 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
     };
 
     if let Some(webhook) = args.alert_webhook.as_deref() {
-        let notifier = match WebhookAlertNotifier::new(webhook) {
+        let auth_config = WebhookAuthConfig {
+            signer: args
+                .webhook_secret
+                .take()
+                .map(|s| WebhookSigner::new(s.into_bytes())),
+            bearer_token: args
+                .webhook_bearer_token
+                .take()
+                .map(zeroize::Zeroizing::new),
+        };
+        let notifier = match build_notifier(webhook, auth_config) {
             Ok(notifier) => notifier,
             Err(error) => {
                 eprintln!("Error: {error}");
