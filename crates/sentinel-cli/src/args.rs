@@ -734,6 +734,9 @@ pub struct TopConsumersArgs {
     pub limit: usize,
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+    /// Path to fleet manifest (sentinel.toml) for fleet mode.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
     #[command(flatten)]
     pub scan: StorageScanOptions,
 }
