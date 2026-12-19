@@ -1,5 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
+use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier, RiskLevel, StorageEntry, TTLReport};
+use zeroize::Zeroizing;
 use sentinel_core::{
     AlertMinLevel, HysteresisFilter, HysteresisSnapshot, RiskLevel, StorageEntry, TTLReport,
 };
@@ -15,6 +17,7 @@ use crate::{
     alerts::{
         datadog::{DatadogAdapter, DatadogSite},
         incident::{dedup_key, IncidentDispatcher, Provider},
+        webhook_auth::{build_notifier, WebhookAuthConfig, WebhookSigner},
     },
     args::WatchArgs,
     commands::{scan::prepare_scan, EXIT_INVALID_ARGS, EXIT_OK},
@@ -130,6 +133,7 @@ pub async fn dispatch_telegram_report(
     }
 }
 
+pub async fn run_watch(mut args: WatchArgs) -> i32 {
 /// Load persisted hysteresis state. A missing file means fresh state; a
 /// corrupted or unsupported-version file warns and also starts fresh.
 pub fn load_hysteresis_state(path: &std::path::Path) -> HysteresisFilter {
@@ -230,18 +234,21 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
 
     let providers = [
         args.pagerduty_routing_key
+            .take()
             .map(|routing_key| Provider::PagerDuty {
                 endpoint: "https://events.pagerduty.com/v2/enqueue"
                     .parse()
                     .expect("valid PagerDuty URL"),
                 routing_key,
             }),
-        args.opsgenie_api_key.map(|api_key| Provider::Opsgenie {
-            endpoint: "https://api.opsgenie.com/v2/alerts"
-                .parse()
-                .expect("valid Opsgenie URL"),
-            api_key,
-        }),
+        args.opsgenie_api_key
+            .take()
+            .map(|api_key| Provider::Opsgenie {
+                endpoint: "https://api.opsgenie.com/v2/alerts"
+                    .parse()
+                    .expect("valid Opsgenie URL"),
+                api_key,
+            }),
     ];
     let mut dispatchers: Vec<_> = match providers
         .into_iter()
@@ -252,6 +259,45 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         Ok(value) => value,
         Err(_) => {
             eprintln!("Error: could not initialize incident HTTP client");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
+    // Extract auth credentials and webhook URL before further borrows of args.
+    let webhook_url = args.scan.alert_webhook.clone();
+    let webhook_secret = args.scan.webhook_secret.take();
+    let webhook_bearer_token = args.scan.webhook_bearer_token.take();
+
+    // Build the optional webhook alert notifier with authentication.
+    let webhook_notifier = if let Some(ref url) = webhook_url {
+        let auth_config = WebhookAuthConfig {
+            signer: webhook_secret.map(|s| WebhookSigner::new(s.into_bytes())),
+            bearer_token: webhook_bearer_token.map(Zeroizing::new),
+        };
+        match build_notifier(url.as_str(), auth_config) {
+            Ok(n) => Some(n),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    } else {
+        None
+    };
+
+    let alert_kind = match args.scan.alert_kind.as_str() {
+        "slack" => AlertKind::Slack,
+        "discord" => AlertKind::Discord,
+        _ => {
+            eprintln!("Error: unsupported --alert-kind");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+    let alert_min_level = match args.scan.alert_min_level.as_str() {
+        "warn" => AlertMinLevel::Warn,
+        "critical" => AlertMinLevel::Critical,
+        _ => {
+            eprintln!("Error: unsupported --alert-min-level");
             return EXIT_INVALID_ARGS;
         }
     };
@@ -324,6 +370,16 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                             eprintln!("Watch notification failed: {error}");
                         }
                     }
+                }
+                if let Some(notifier) = &webhook_notifier {
+                    if let Err(_error) = notifier.notify(&report, alert_kind, alert_min_level).await
+                    {
+                        eprintln!("Warning: alert delivery failed");
+                    }
+                }
+                if let Some(dd) = datadog.as_mut() {
+                    if let Err(error) = dd.observe(&report).await {
+                        eprintln!("Datadog notification failed: {error}");
                     if let Some(dd) = datadog.as_mut() {
                         if let Err(error) = dd.observe(&report).await {
                             eprintln!("Datadog notification failed: {error}");
@@ -370,6 +426,16 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
             ) => {
                 eprintln!("Error: {error}");
                 return EXIT_INVALID_ARGS;
+            }
+            Err(sentinel_core::SentinelError::CircuitBreakerOpen { cooldown_secs }) => {
+                // The circuit breaker is open: too many consecutive RPC failures have
+                // been recorded. Do not issue another request; just log and wait out
+                // the configured iteration interval before attempting a half-open probe.
+                eprintln!(
+                    "Watch: RPC requests are temporarily paused — the circuit breaker is open \
+                     after repeated failures. The next probe is permitted after the \
+                     {cooldown_secs}s cooldown."
+                );
             }
             Err(error) => eprintln!("Watch scan failed: {error}"),
         }
