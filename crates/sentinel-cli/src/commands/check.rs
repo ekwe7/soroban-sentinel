@@ -10,6 +10,7 @@ use crate::args::CheckArgs;
 use crate::commands::{
     EXIT_CRITICAL_OR_ARCHIVED, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
 };
+use crate::commands::output::write_output;
 use crate::config::load_manifest;
 use crate::formatters::{render_text_with_options, JsonTTLReport};
 
@@ -80,13 +81,15 @@ pub async fn run_check(args: CheckArgs) -> i32 {
             ..Summary::default()
         },
     };
+    let mut output_buffer = String::new();
+    
     for contract in fleet.contracts {
         let id = contract.request.contract_id_strkey.clone();
         if !json {
             if let Some(name) = &contract.name {
-                println!("=== {name} ({id}) ===");
+                output_buffer.push_str(&format!("=== {name} ({id}) ===\n"));
             } else {
-                println!("=== {id} ===");
+                output_buffer.push_str(&format!("=== {id} ===\n"));
             }
         }
         let (status, report, error) = match scan.execute(contract.request).await {
@@ -100,7 +103,8 @@ pub async fn run_check(args: CheckArgs) -> i32 {
                     RiskLevel::Archived => overall.summary.archived += 1,
                 }
                 if !json {
-                    println!("{}", render_text_with_options(&report, args.no_color));
+                    output_buffer.push_str(&render_text_with_options(&report, args.no_color));
+                    output_buffer.push('\n');
                 }
                 (
                     Some(status),
@@ -124,7 +128,7 @@ pub async fn run_check(args: CheckArgs) -> i32 {
                     _ => "Contract scan failed".to_owned(),
                 };
                 if !json {
-                    println!("Error: {error}");
+                    output_buffer.push_str(&format!("Error: {error}\n"));
                 }
                 (None, None, Some(error))
             }
@@ -141,7 +145,7 @@ pub async fn run_check(args: CheckArgs) -> i32 {
     }
     if json {
         match serde_json::to_string_pretty(&overall) {
-            Ok(output) => println!("{output}"),
+            Ok(output) => output_buffer.push_str(&output),
             Err(error) => {
                 eprintln!("Error: {error}");
                 return EXIT_RPC_FAILURE;
@@ -149,11 +153,18 @@ pub async fn run_check(args: CheckArgs) -> i32 {
         }
     } else {
         let s = &overall.summary;
-        println!(
-            "Overall summary: {} contracts, {} OK, {} WARN, {} CRITICAL, {} ARCHIVED, {} FAILED",
+        output_buffer.push_str(&format!(
+            "Overall summary: {} contracts, {} OK, {} WARN, {} CRITICAL, {} ARCHIVED, {} FAILED\n",
             s.total, s.ok, s.warn, s.critical, s.archived, s.failed
-        );
+        ));
     }
+    
+    // Write output
+    if let Err(error) = write_output(args.output.as_deref(), &output_buffer) {
+        eprintln!("Error writing output: {error}");
+        return EXIT_RPC_FAILURE;
+    }
+    
     overall.summary.exit_code()
 }
 

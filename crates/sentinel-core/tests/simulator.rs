@@ -1,6 +1,6 @@
 use sentinel_core::{
     build_extend_footprint_ttl_envelope, envelope_to_xdr_base64, RentEstimate, SimulationEngine,
-    SorobanRpcClient,
+    SimulationOptions, SorobanRpcClient,
 };
 use stellar_xdr::curr::{
     ContractDataDurability, Hash, LedgerKey, LedgerKeyContractData, ScAddress, ScVal,
@@ -93,4 +93,51 @@ async fn simulate_transaction_rejects_malformed_response() {
         error,
         sentinel_core::SentinelError::SerializationError(_)
     ));
+}
+
+#[test]
+fn simulation_options_default_has_no_leeway() {
+    let options = SimulationOptions::default();
+    assert_eq!(options.resource_leeway_percent, None);
+}
+
+#[test]
+fn simulation_options_builder_sets_leeway() {
+    let options = SimulationOptions::new().with_resource_leeway(25);
+    assert_eq!(options.resource_leeway_percent, Some(25));
+}
+
+#[tokio::test]
+async fn simulate_transaction_with_options_backward_compatible() {
+    // The default implementation of simulate_transaction_with_options
+    // should delegate to simulate_transaction for backward compatibility
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {
+                "minResourceFee": "5000", "latestLedger": 100
+            }
+        })))
+        .mount(&server)
+        .await;
+    
+    let client = SorobanRpcClient::new(server.uri());
+    let xdr = transaction_xdr().await;
+    
+    // With options (should work via default delegation)
+    let result_with_options = client
+        .simulate_transaction_with_options(
+            &xdr,
+            100,
+            SimulationOptions::new().with_resource_leeway(10),
+        )
+        .await
+        .unwrap();
+    
+    // Without options (original method)
+    let result_without = client.simulate_transaction(&xdr, 100).await.unwrap();
+    
+    // Both should return same result since SorobanRpcClient doesn't implement custom leeway yet
+    assert_eq!(result_with_options, result_without);
 }

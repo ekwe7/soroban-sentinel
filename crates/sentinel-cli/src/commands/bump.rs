@@ -78,6 +78,7 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
         base_fee: 100,
         network: args.network.clone(),
         rpc_url: Some(rpc_url.clone()),
+        resource_leeway: args.resource_leeway,
     };
 
     let output = match run_bundle_inner(bundle_args).await {

@@ -1,6 +1,8 @@
 //! One-shot fleet scorecards using the manifest's existing scan settings.
 use crate::args::HealthMatrixArgs;
+use crate::commands::output::write_output;
 use crate::config::load_manifest;
+use crate::formatters::text::is_color_disabled;
 use sentinel_core::adapters::SorobanRpcClient;
 use sentinel_core::domain::RiskLevel;
 use sentinel_core::usecases::{ScanContractUseCase, TTLReport};
@@ -49,6 +51,12 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
     };
     let scan = ScanContractUseCase::new(SorobanRpcClient::new(fleet.rpc_url));
     let mut table = comfy_table::Table::new();
+    
+    // Apply no-color settings
+    if is_color_disabled(args.no_color) {
+        table.force_no_tty();
+    }
+    
     table.set_header([
         "Contract",
         "Health Score",
@@ -133,6 +141,12 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
             }
         }
     }
-    println!("{table}");
+    
+    let output_text = format!("{table}\n");
+    if let Err(error) = write_output(args.output.as_deref(), &output_text) {
+        eprintln!("Error writing output: {error}");
+        return 10;
+    }
+    
     exit
 }

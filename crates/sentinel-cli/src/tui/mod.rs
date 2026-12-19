@@ -77,6 +77,49 @@ impl Panel {
     }
 }
 
+/// Filter mode for the entry table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMode {
+    /// Show all entries.
+    All,
+    /// Show only entries with WARN, CRITICAL, or ARCHIVED status.
+    AtRisk,
+    /// Show only CRITICAL or ARCHIVED entries.
+    CriticalArchived,
+}
+
+impl FilterMode {
+    /// Advances to the next filter mode.
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::AtRisk,
+            Self::AtRisk => Self::CriticalArchived,
+            Self::CriticalArchived => Self::All,
+        }
+    }
+
+    /// Returns a human-readable label for the filter mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::AtRisk => "At-Risk",
+            Self::CriticalArchived => "Critical/Archived",
+        }
+    }
+
+    /// Returns true if an entry matches this filter.
+    pub fn matches(self, status: RiskLevel) -> bool {
+        match self {
+            Self::All => true,
+            Self::AtRisk => matches!(
+                status,
+                RiskLevel::Warn | RiskLevel::Critical | RiskLevel::Archived
+            ),
+            Self::CriticalArchived => matches!(status, RiskLevel::Critical | RiskLevel::Archived),
+        }
+    }
+}
+
 /// Application state for the TUI event loop.
 #[derive(Debug)]
 pub struct App<'a> {
@@ -98,6 +141,16 @@ pub struct App<'a> {
     pub sort_column: SortColumn,
     /// When true, the active column is sorted descending.
     pub sort_descending: bool,
+    /// Current filter mode.
+    pub filter_mode: FilterMode,
+    /// Active search query.
+    pub search_query: String,
+    /// Whether search input is currently active.
+    pub search_active: bool,
+    /// Export feedback message (temporary).
+    pub export_message: Option<String>,
+    /// Countdown for clearing export message.
+    pub export_message_countdown: usize,
 }
 
 impl<'a> App<'a> {
@@ -113,39 +166,136 @@ impl<'a> App<'a> {
             panel: Panel::Entries,
             sort_column: SortColumn::RemainingLedgers,
             sort_descending: false,
+            filter_mode: FilterMode::All,
+            search_query: String::new(),
+            search_active: false,
+            export_message: None,
+            export_message_countdown: 0,
         };
         app.apply_sort();
         app
     }
 
+    /// Returns entries matching the current filter and search query.
+    pub fn filtered_entries(&self) -> Vec<&StorageEntryReport> {
+        self.report
+            .entries
+            .iter()
+            .filter(|entry| {
+                // Apply risk filter
+                if !self.filter_mode.matches(entry.status) {
+                    return false;
+                }
+                // Apply search filter
+                if !self.search_query.is_empty() {
+                    let query_lower = self.search_query.to_lowercase();
+                    if !entry.key_identifier.to_lowercase().contains(&query_lower) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Returns the number of filtered entries.
+    pub fn filtered_count(&self) -> usize {
+        self.filtered_entries().len()
+    }
+
+    /// Cycles to the next filter mode and resets selection.
+    pub fn cycle_filter(&mut self) {
+        self.filter_mode = self.filter_mode.next();
+        self.reset_selection();
+    }
+
+    /// Enters search mode.
+    pub fn enter_search(&mut self) {
+        self.search_active = true;
+    }
+
+    /// Exits search mode.
+    pub fn exit_search(&mut self) {
+        self.search_active = false;
+    }
+
+    /// Clears the search query and exits search mode.
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_active = false;
+        self.reset_selection();
+    }
+
+    /// Adds a character to the search query.
+    pub fn push_search_char(&mut self, c: char) {
+        self.search_query.push(c);
+        self.reset_selection();
+    }
+
+    /// Removes the last character from the search query.
+    pub fn pop_search_char(&mut self) {
+        self.search_query.pop();
+        self.reset_selection();
+    }
+
+    /// Resets selection to the first visible entry after filtering.
+    fn reset_selection(&mut self) {
+        self.selected = 0;
+        self.table_offset = 0;
+    }
+
+    /// Sets an export feedback message.
+    pub fn set_export_message(&mut self, message: String) {
+        self.export_message = Some(message);
+        self.export_message_countdown = 5; // Show for ~5 redraws
+    }
+
+    /// Decrements the export message countdown and clears if zero.
+    pub fn tick_export_message(&mut self) {
+        if self.export_message_countdown > 0 {
+            self.export_message_countdown -= 1;
+            if self.export_message_countdown == 0 {
+                self.export_message = None;
+            }
+        }
+    }
+
     /// Moves the selection up by one row.
     pub fn move_up(&mut self) {
+        if self.filtered_count() == 0 {
+            return;
+        }
         self.selected = self.selected.saturating_sub(1);
         self.ensure_visible();
     }
 
     /// Moves the selection down by one row.
     pub fn move_down(&mut self) {
-        if self.report.entries.is_empty() {
+        let count = self.filtered_count();
+        if count == 0 {
             return;
         }
-        self.selected = (self.selected + 1).min(self.report.entries.len() - 1);
+        self.selected = (self.selected + 1).min(count - 1);
         self.ensure_visible();
     }
 
     /// Moves the selection up by one viewport page.
     pub fn page_up(&mut self) {
+        if self.filtered_count() == 0 {
+            return;
+        }
         self.selected = self.selected.saturating_sub(self.viewport_height.max(1));
         self.ensure_visible();
     }
 
     /// Moves the selection down by one viewport page.
     pub fn page_down(&mut self) {
-        if self.report.entries.is_empty() {
+        let count = self.filtered_count();
+        if count == 0 {
             return;
         }
         self.selected =
-            (self.selected + self.viewport_height.max(1)).min(self.report.entries.len() - 1);
+            (self.selected + self.viewport_height.max(1)).min(count - 1);
         self.ensure_visible();
     }
 
@@ -222,7 +372,7 @@ fn risk_rank(status: RiskLevel) -> u8 {
 
 /// Returns the selected entry, if any.
 pub fn selected_entry<'app, 'net>(app: &'app App<'net>) -> Option<&'app StorageEntryReport> {
-    app.report.entries.get(app.selected)
+    app.filtered_entries().get(app.selected).copied()
 }
 
 /// Computes a 0.0–1.0 health ratio relative to the warning threshold.
@@ -297,8 +447,10 @@ fn render_table(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &mut Ap
         Color::DarkGray
     };
     let sort_marker = if app.sort_descending { "▼" } else { "▲" };
+    let filtered = app.filtered_entries();
     let title = format!(
-        " Storage Entries ({}) — sort: {} {} ",
+        " Storage Entries ({}/{}) — sort: {} {} ",
+        filtered.len(),
         app.report.entries.len(),
         app.sort_column.label(),
         sort_marker
@@ -342,9 +494,7 @@ fn render_table(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &mut Ap
     .style(Style::default().fg(Color::Yellow))
     .bottom_margin(1);
 
-    let rows: Vec<Row<'_>> = app
-        .report
-        .entries
+    let rows: Vec<Row<'_>> = filtered
         .iter()
         .enumerate()
         .skip(app.table_offset)
@@ -460,17 +610,40 @@ fn render_detail(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App<'
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App<'_>) {
+    // Build footer text parts
+    let mut parts = Vec::new();
+    
+    // Export feedback message
+    if let Some(msg) = &app.export_message {
+        parts.push(format!(" {} |", msg));
+    }
+    
+    // Filter status
+    parts.push(format!(" Filter: {} (f) |", app.filter_mode.label()));
+    
+    // Search status
+    if app.search_active {
+        parts.push(format!(" Search: {} (Enter/Esc) |", app.search_query));
+    } else if !app.search_query.is_empty() {
+        parts.push(format!(" Search: '{}' (Esc to clear) |", app.search_query));
+    } else {
+        parts.push(" Search: / |".to_string());
+    }
+    
+    // Panel-specific hints
     let panel_hint = match app.panel {
-        Panel::Entries => "Up/Down: select  PgUp/PgDn: page",
-        Panel::Detail => "Tab: switch panel",
+        Panel::Entries => "Up/Down/PgUp/PgDn",
+        Panel::Detail => "Tab: switch",
     };
-    let footer = Paragraph::new(format!(
-        " Tab: panel | ←/→: sort | s: reverse | {} | q/Esc: quit | {} entries ",
-        panel_hint,
-        app.report.entries.len()
-    ))
-    .wrap(Wrap { trim: true })
-    .block(Block::default().borders(Borders::ALL));
+    parts.push(format!(" {} |", panel_hint));
+    
+    // General shortcuts
+    parts.push(" e: export | Tab: panel | ←/→: sort | s: reverse | q/Esc: quit".to_string());
+    
+    let footer_text = parts.join("");
+    let footer = Paragraph::new(footer_text)
+        .wrap(Wrap { trim: true })
+        .block(Block::default().borders(Borders::ALL));
     frame.render_widget(footer, area);
 }
 

@@ -14,6 +14,7 @@ pub mod init;
 pub mod key_diff;
 pub mod keys;
 pub mod network;
+pub mod output;
 pub mod prune_plan;
 pub mod restore;
 pub mod sac;

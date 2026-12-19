@@ -670,6 +670,10 @@ pub struct BundleArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+
+    /// Resource leeway percentage (0-100) applied to simulation estimates.
+    #[arg(long, value_name = "PCT", value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub resource_leeway: Option<u8>,
 }
 
 /// Command-line arguments for the `sentinel restore` command.
@@ -739,6 +743,10 @@ pub struct CheckArgs {
     /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
     #[arg(long = "no-color")]
     pub no_color: bool,
+
+    /// Write report output to a file instead of stdout
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<String>,
 }
 
 /// Shared selection for read-only contract entry inspection.
@@ -770,6 +778,12 @@ pub struct TopConsumersArgs {
     pub format: String,
     #[command(flatten)]
     pub scan: StorageScanOptions,
+    /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
+    #[arg(long = "no-color")]
+    pub no_color: bool,
+    /// Write report output to a file instead of stdout
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<String>,
 }
 
 /// Command-line arguments for the `sentinel audit-keys` command.
@@ -860,6 +874,10 @@ pub struct BumpArgs {
     /// Network passphrase required when a custom RPC URL is used.
     #[arg(long, value_name = "PASSPHRASE")]
     pub network_passphrase: Option<String>,
+
+    /// Resource leeway percentage (0-100) applied to simulation estimates.
+    #[arg(long, value_name = "PCT", value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub resource_leeway: Option<u8>,
 }
 
 /// Command-line arguments for `sentinel network`.
@@ -1198,6 +1216,12 @@ pub struct HealthMatrixArgs {
     pub rent_fee_per_kib: Option<u64>,
     #[arg(long, requires = "rent_fee_per_kib", value_parser = clap::value_parser!(u64).range(1..))]
     pub rent_denominator: Option<u64>,
+    /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
+    #[arg(long = "no-color")]
+    pub no_color: bool,
+    /// Write report output to a file instead of stdout
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<String>,
 }
 
 #[derive(Args, Debug)]
