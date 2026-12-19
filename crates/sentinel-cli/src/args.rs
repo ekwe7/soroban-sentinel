@@ -235,6 +235,12 @@ pub struct WatchArgs {
         value_name = "WEBHOOK_URL"
     )]
     pub alert_teams: Option<String>,
+    /// Buffer alert entries for this many seconds before sending a digest (0 sends immediately)
+    #[arg(long = "alert-digest-window", default_value_t = 0)]
+    pub alert_digest_window: u64,
+    /// Flush a digest after this many distinct breaching entries
+    #[arg(long = "alert-digest-max-items", default_value_t = 20, value_parser = clap::value_parser!(usize).range(1..))]
+    pub alert_digest_max_items: usize,
 }
 
 impl std::fmt::Debug for WatchArgs {
@@ -710,6 +716,13 @@ pub struct RestoreArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+    /// Read and validate a Stellar secret key from a file.
+    #[arg(long, value_name = "PATH")]
+    pub secret_file: Option<std::path::PathBuf>,
+
+    /// Allow a secret file readable by group or others on Unix.
+    #[arg(long, requires = "secret_file")]
+    pub allow_insecure_perms: bool,
 }
 
 /// Command-line arguments for a one-shot manifest check.
@@ -860,6 +873,13 @@ pub struct BumpArgs {
     /// Network passphrase required when a custom RPC URL is used.
     #[arg(long, value_name = "PASSPHRASE")]
     pub network_passphrase: Option<String>,
+    /// Read the Stellar secret key from a file instead of SENTINEL_SECRET_KEY.
+    #[arg(long, value_name = "PATH")]
+    pub secret_file: Option<std::path::PathBuf>,
+
+    /// Allow a secret file readable by group or others on Unix.
+    #[arg(long, requires = "secret_file")]
+    pub allow_insecure_perms: bool,
 }
 
 /// Command-line arguments for `sentinel network`.
