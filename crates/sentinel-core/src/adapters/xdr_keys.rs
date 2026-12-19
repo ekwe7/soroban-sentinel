@@ -1,5 +1,6 @@
 //! Deterministic XDR key derivation adapter using `stellar-xdr` and `stellar-strkey`.
 
+use serde_json::{json, Value};
 use std::str::FromStr;
 use stellar_strkey::Contract;
 use stellar_xdr::curr::{
@@ -298,38 +299,185 @@ pub fn extract_sac_admin_address(entry_xdr_base64: &str) -> SentinelResult<Optio
     Ok(None)
 }
 
-/// Produces a human-readable summary of an `ScVal` key.
+/// Maximum nesting depth accepted by the human-readable ScVal formatter.
+pub const MAX_SCVAL_FORMAT_DEPTH: usize = 32;
+
+/// Converts an ScVal into a structured JSON representation.
+///
+/// Maps are represented as arrays of key/value objects so that non-string
+/// ScVal map keys are preserved without lossy JSON object-key conversion.
+pub fn scval_to_json(scval: &ScVal) -> SentinelResult<Value> {
+    scval_to_json_at_depth(scval, 0)
+}
+
+fn scval_to_json_at_depth(scval: &ScVal, depth: usize) -> SentinelResult<Value> {
+    if depth > MAX_SCVAL_FORMAT_DEPTH {
+        return Err(SentinelError::SerializationError(format!(
+            "ScVal nesting exceeds maximum depth of {}",
+            MAX_SCVAL_FORMAT_DEPTH
+        )));
+    }
+
+    let next_depth = depth + 1;
+
+    let value = match scval {
+        ScVal::Bool(value) => json!(value),
+        ScVal::Void => Value::Null,
+
+        ScVal::Symbol(value) => json!(value.0.to_string()),
+        ScVal::String(value) => json!(value.0.to_string()),
+
+        ScVal::U32(value) => json!(value),
+        ScVal::I32(value) => json!(value),
+        ScVal::U64(value) => json!(value),
+        ScVal::I64(value) => json!(value),
+
+        // Wide integers are strings to avoid losing precision in JSON clients
+        // whose numeric representation is limited to IEEE-754 doubles.
+        ScVal::U128(value) => {
+            let number = ((value.hi as u128) << 64) | value.lo as u128;
+            json!(number.to_string())
+        }
+        ScVal::I128(value) => {
+            let number = ((value.hi as i128) << 64) | value.lo as i128;
+            json!(number.to_string())
+        }
+
+        ScVal::Bytes(value) => {
+            let bytes: Vec<u8> = value.0.iter().copied().collect();
+            json!({
+                "type": "bytes",
+                "length": bytes.len(),
+                "values": bytes
+            })
+        }
+
+        ScVal::Address(address) => {
+            let formatted = match address {
+                ScAddress::Account(account) => {
+                    let AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(raw))) = account;
+                    stellar_strkey::ed25519::PublicKey(*raw).to_string()
+                }
+                ScAddress::Contract(Hash(raw)) => {
+                    stellar_strkey::Contract(*raw).to_string()
+                }
+            };
+
+            json!({
+                "type": "address",
+                "value": formatted
+            })
+        }
+
+        ScVal::Vec(Some(values)) => {
+            let mut output = Vec::with_capacity(values.0.len());
+
+            for item in &values.0 {
+                output.push(scval_to_json_at_depth(item, next_depth)?);
+            }
+
+            json!(output)
+        }
+
+        ScVal::Vec(None) => Value::Null,
+
+        ScVal::Map(Some(values)) => {
+            let mut output = Vec::with_capacity(values.0.len());
+
+            for entry in &values.0 {
+                output.push(json!({
+                    "key": scval_to_json_at_depth(&entry.key, next_depth)?,
+                    "value": scval_to_json_at_depth(&entry.val, next_depth)?
+                }));
+            }
+
+            json!(output)
+        }
+
+        ScVal::Map(None) => Value::Null,
+
+        // Preserve a readable fallback for ScVal variants not explicitly
+        // represented above.
+        other => json!({
+            "type": "xdr",
+            "value": format!("{other:?}")
+        }),
+    };
+
+    Ok(value)
+}
+
+/// Produces a readable JSON-formatted representation of an ScVal.
+///
+/// If the value exceeds the maximum nesting depth, a descriptive marker is
+/// returned instead of recursively formatting an unbounded value.
+pub fn format_scval(scval: &ScVal) -> String {
+    match scval_to_json(scval) {
+        Ok(value) => serde_json::to_string_pretty(&value)
+            .unwrap_or_else(|error| format!("<JSON formatting error: {error}>")),
+        Err(error) => format!("<ScVal formatting error: {error}>"),
+    }
+}
+
+/// Produces a concise, human-readable summary of an ScVal.
+///
+/// This function is retained for compatibility with existing callers.
 pub fn summarize_scval(scval: &ScVal) -> String {
     match scval {
-        ScVal::Symbol(sym) => sym.0.to_string(),
-        ScVal::String(s) => s.0.to_string(),
-        ScVal::U32(n) => n.to_string(),
-        ScVal::I32(n) => n.to_string(),
-        ScVal::U64(n) => n.to_string(),
-        ScVal::I64(n) => n.to_string(),
-        ScVal::Bool(b) => b.to_string(),
-        ScVal::Address(addr) => match addr {
-            ScAddress::Account(acc) => {
-                let AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(raw))) = acc;
+        ScVal::Symbol(value) => value.0.to_string(),
+        ScVal::String(value) => value.0.to_string(),
+        ScVal::U32(value) => value.to_string(),
+        ScVal::I32(value) => value.to_string(),
+        ScVal::U64(value) => value.to_string(),
+        ScVal::I64(value) => value.to_string(),
+
+        ScVal::U128(value) => {
+            let number = ((value.hi as u128) << 64) | value.lo as u128;
+            number.to_string()
+        }
+        ScVal::I128(value) => {
+            let number = ((value.hi as i128) << 64) | value.lo as i128;
+            number.to_string()
+        }
+
+        ScVal::Bool(value) => value.to_string(),
+        ScVal::Address(address) => match address {
+            ScAddress::Account(account) => {
+                let AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(raw))) = account;
                 stellar_strkey::ed25519::PublicKey(*raw).to_string()
             }
-            ScAddress::Contract(Hash(hash)) => stellar_strkey::Contract(*hash).to_string(),
+            ScAddress::Contract(Hash(raw)) => stellar_strkey::Contract(*raw).to_string(),
         },
-        ScVal::Vec(Some(vec)) => {
-            let items: Vec<String> = vec.0.iter().map(summarize_scval).collect();
+
+        ScVal::Vec(Some(values)) => {
+            let items: Vec<String> = values.0.iter().map(summarize_scval).collect();
             format!("[{}]", items.join(", "))
         }
-        ScVal::Map(Some(map)) => {
-            let entries: Vec<String> = map
+
+        ScVal::Vec(None) => "[]".to_string(),
+
+        ScVal::Map(Some(values)) => {
+            let entries: Vec<String> = values
                 .0
                 .iter()
-                .map(|e| format!("{}: {}", summarize_scval(&e.key), summarize_scval(&e.val)))
+                .map(|entry| {
+                    format!(
+                        "{}: {}",
+                        summarize_scval(&entry.key),
+                        summarize_scval(&entry.val)
+                    )
+                })
                 .collect();
+
             format!("{{{}}}", entries.join(", "))
         }
-        ScVal::Bytes(b) => format!("bytes[{}]", b.0.len()),
+
+        ScVal::Map(None) => "{}".to_string(),
+
+        ScVal::Bytes(value) => format!("bytes[{}]", value.0.len()),
         ScVal::Void => "void".to_string(),
-        other => format!("{:?}", other),
+
+        other => format!("{other:?}"),
     }
 }
 
@@ -1078,6 +1226,78 @@ mod tests {
         assert!(!info.is_native);
     }
 
+#[test]
+fn format_scval_formats_nested_vec_and_map() {
+    let nested = ScVal::Vec(Some(
+        vec![
+            ScVal::Symbol(ScSymbol("Balance".try_into().unwrap())),
+            ScVal::Map(Some(
+                vec![ScMapEntry {
+                    key: ScVal::Symbol(ScSymbol("amount".try_into().unwrap())),
+                    val: ScVal::U32(500),
+                }]
+                .try_into()
+                .unwrap(),
+            )),
+        ]
+        .try_into()
+        .unwrap(),
+    ));
+
+    let formatted = format_scval(&nested);
+
+    assert!(formatted.contains("Balance"));
+    assert!(formatted.contains("amount"));
+    assert!(formatted.contains("500"));
+}
+
+#[test]
+fn scval_to_json_preserves_wide_integer_values() {
+    let unsigned = ScVal::U128(stellar_xdr::curr::Uint128 {
+        hi: 1,
+        lo: 10,
+    });
+
+    let signed = ScVal::I128(stellar_xdr::curr::Int128 {
+        hi: -1,
+        lo: 10,
+    });
+
+    let unsigned_json = scval_to_json(&unsigned).unwrap();
+    let signed_json = scval_to_json(&signed).unwrap();
+
+    assert_eq!(unsigned_json, "18446744073709551626");
+    assert_eq!(
+        signed_json,
+        (((-1i128) << 64) | 10i128).to_string()
+    );
+}
+
+#[test]
+fn scval_to_json_formats_contract_address() {
+    let raw = [7u8; 32];
+
+    let value = ScVal::Address(ScAddress::Contract(Hash(raw)));
+    let json = scval_to_json(&value).unwrap();
+
+    assert_eq!(
+        json["value"],
+        stellar_strkey::Contract(raw).to_string()
+    );
+}
+
+#[test]
+fn scval_to_json_rejects_excessive_nesting() {
+    let mut value = ScVal::U32(1);
+
+    for _ in 0..=MAX_SCVAL_FORMAT_DEPTH {
+        value = ScVal::Vec(Some(vec![value].try_into().unwrap()));
+    }
+
+    assert!(scval_to_json(&value).is_err());
+}
+
+    
     #[test]
     fn test_extract_sac_asset_info_wasm_returns_none() {
         use stellar_xdr::curr::{ContractDataEntry, ExtensionPoint, ScContractInstance};
