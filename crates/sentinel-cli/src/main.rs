@@ -97,6 +97,7 @@ async fn main() {
         Commands::TraceRoute(args) => commands::trace_route::run_trace_route(args).await,
         Commands::Events(args) => commands::events::run_events(args).await,
         Commands::Watch(args) => commands::watch::run_watch(*args).await,
+        Commands::AlertTest(args) => commands::run_alert_test(args).await,
         Commands::Forecast(args) => commands::run_forecast(args).await,
         Commands::EstimateGas(args) => commands::run_estimate_gas(args).await,
         Commands::Trend(args) => commands::run_trend(args),

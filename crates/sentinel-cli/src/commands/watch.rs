@@ -344,29 +344,60 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
     };
 
     let providers = [
-        args.pagerduty_routing_key
-            .map(|routing_key| Provider::PagerDuty {
-                endpoint: "https://events.pagerduty.com/v2/enqueue"
-                    .parse()
-                    .expect("valid PagerDuty URL"),
-                routing_key,
-            }),
-        args.opsgenie_api_key.map(|api_key| Provider::Opsgenie {
-            endpoint: "https://api.opsgenie.com/v2/alerts"
-                .parse()
-                .expect("valid Opsgenie URL"),
-            api_key,
+        args.pagerduty_routing_key.map(|routing_key| {
+            (
+                "pagerduty",
+                Provider::PagerDuty {
+                    endpoint: pagerduty_endpoint,
+                    routing_key,
+                },
+            )
+        }),
+        args.opsgenie_api_key.map(|api_key| {
+            (
+                "opsgenie",
+                Provider::Opsgenie {
+                    endpoint: opsgenie_endpoint,
+                    api_key,
+                },
+            )
         }),
     ];
-    let mut dispatchers: Vec<_> = match providers
-        .into_iter()
-        .flatten()
-        .map(IncidentDispatcher::new)
-        .collect()
-    {
-        Ok(value) => value,
-        Err(_) => {
-            eprintln!("Error: could not initialize incident HTTP client");
+    let mut dispatchers = Vec::new();
+    for (channel, provider) in providers.into_iter().flatten() {
+        match IncidentDispatcher::new(provider) {
+            Ok(dispatcher) => dispatchers.push((channel, dispatcher)),
+            Err(_) => {
+                eprintln!("Error: could not initialize incident HTTP client");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    }
+
+    let mut webhook = if args.scan.alert_webhook.is_some() {
+        match WebhookAlertNotifier::new(args.scan.alert_webhook.as_deref().unwrap_or_default()) {
+            Ok(notifier) => Some(notifier),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    } else {
+        None
+    };
+    let webhook_kind = match args.scan.alert_kind.as_str() {
+        "slack" => AlertKind::Slack,
+        "discord" => AlertKind::Discord,
+        _ => {
+            eprintln!("Error: --alert-kind must be slack or discord");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+    let global_webhook_level = match args.scan.alert_min_level.as_str() {
+        "warn" => AlertMinLevel::Warn,
+        "critical" => AlertMinLevel::Critical,
+        _ => {
+            eprintln!("Error: --alert-min-level must be warn or critical");
             return EXIT_INVALID_ARGS;
         }
     };
