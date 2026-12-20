@@ -83,7 +83,24 @@ Before submitting a Pull Request, all changes must pass the workspace verificati
 
 ---
 
-## 5. Pull Request Expectations
+
+
+## 5. Architecture & Port/Adapter Contracts
+
+Soroban Sentinel uses a Ports and Adapters (Hexagonal Architecture) approach. Before implementing a new core capability or infrastructure integration, review the [Port and Adapter Contracts](docs/PORT_ADAPTER_CONTRACTS.md).
+
+The reference documents:
+- Core port interfaces and their responsibilities.
+- Concrete adapters and decorators.
+- Thread-safety and asynchronous interface expectations.
+- Core error types and CLI exit-code conventions.
+- Offline integration testing with `wiremock` and `assert_cmd`.
+
+New CLI commands should include deterministic integration tests. Prefer local `wiremock` servers over live RPC endpoints so tests remain offline and reproducible.
+
+When adding or changing exit-code behavior, verify the relevant command constants and update the architecture reference if necessary.
+
+## 6. Pull Request Expectations
 
 * **Target Branch**: Submit PRs against the `main` branch.
 * **Link Issue**: Reference the corresponding issue in your PR title or description (e.g., `Closes #<number>`).
@@ -97,7 +114,7 @@ Before submitting a Pull Request, all changes must pass the workspace verificati
 
 ---
 
-## 6. Security & Safe Coding Practices
+## 7. Security & Safe Coding Practices
 
 * **Read-Only by Default**: The inspection CLI does not require, accept, or process private keys or secret seeds. Never add unnecessary secret-handling logic to inspection workflows.
 * **No Secrets**: Never commit private keys, API tokens, or credentials to Git.
@@ -107,8 +124,10 @@ Before submitting a Pull Request, all changes must pass the workspace verificati
 
 ---
 
-## 7. Additional References
+## 8. Additional References
 
 * [docs/OPEN_SOURCE_CONTRIBUTION_PLAN.md](docs/OPEN_SOURCE_CONTRIBUTION_PLAN.md) — Contribution workflow, complexity levels, and how to find open issues.
 * [docs/ARCHITECTURE_DECISION.md](docs/ARCHITECTURE_DECISION.md) — Architectural pattern (Hexagonal / Ports & Adapters).
 * [docs/SECURITY.md](docs/SECURITY.md) — Security policy and threat model.
+
+* [docs/PORT_ADAPTER_CONTRACTS.md](docs/PORT_ADAPTER_CONTRACTS.md) — Core ports, adapters, error handling, CLI exit codes, and offline testing conventions.

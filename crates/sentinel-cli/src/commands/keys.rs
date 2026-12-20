@@ -3,6 +3,8 @@ use sentinel_core::adapters::{
 };
 use sentinel_core::error::SentinelError;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
+use sentinel_core::adapters::scval_to_json;
 use stellar_xdr::curr::{
     ContractDataDurability, Hash, LedgerKey, LedgerKeyContractData, Limits, ReadXdr, ScAddress,
     ScVal, WriteXdr,
@@ -20,6 +22,8 @@ struct KeyOutput {
     contract: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     durability: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<JsonValue>,
 }
 
 pub fn run_key_encode(args: KeyEncodeArgs) -> i32 {
@@ -76,37 +80,55 @@ pub fn run_key_encode(args: KeyEncodeArgs) -> i32 {
     )
 }
 
+
 pub fn run_key_decode(args: KeyDecodeArgs) -> i32 {
     if let Ok(key) = LedgerKey::from_xdr_base64(&args.xdr, safe_xdr_limits()) {
-        let representation = match key {
-            LedgerKey::ContractData(data) => summarize_scval(&data.key),
-            other => format!("{other:?}"),
+        let (representation, value) = match &key {
+            LedgerKey::ContractData(data) => (
+                summarize_scval(&data.key),
+                scval_to_json(&data.key).ok(),
+            ),
+            other => (format!("{other:?}"), None),
         };
+
         return emit(
             KeyOutput {
                 kind: "LedgerKey",
                 xdr: args.xdr,
                 representation,
+                value,
                 contract: None,
                 durability: None,
             },
             &args.format,
         );
     }
+
     match ScVal::from_xdr_base64(&args.xdr, safe_xdr_limits()) {
-        Ok(scval) => emit(
-            KeyOutput {
-                kind: "ScVal",
-                xdr: args.xdr,
-                representation: summarize_scval(&scval),
-                contract: None,
-                durability: None,
-            },
-            &args.format,
-        ),
-        Err(error) => invalid(format!("invalid LedgerKey or ScVal XDR: {error}")),
+        Ok(scval) => {
+            let value = match scval_to_json(&scval) {
+                Ok(value) => Some(value),
+                Err(error) => return invalid(error),
+            };
+
+            emit(
+                KeyOutput {
+                    kind: "ScVal",
+                    xdr: args.xdr,
+                    representation: summarize_scval(&scval),
+                    value,
+                    contract: None,
+                    durability: None,
+                },
+                &args.format,
+            )
+        }
+        Err(error) => invalid(format!(
+            "invalid LedgerKey or ScVal XDR: {error}"
+        )),
     }
 }
+
 
 fn emit(output: KeyOutput, format: &str) -> i32 {
     if format == "json" {

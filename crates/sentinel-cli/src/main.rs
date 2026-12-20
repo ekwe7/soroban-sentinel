@@ -72,6 +72,9 @@ async fn main() {
     let telemetry = telemetry::init(&TelemetryConfig::resolve(cli.otlp_endpoint.as_deref()));
 
     let exit_code = match cli.command {
+        Commands::Explain(args) => commands::run_explain(args),
+        Commands::ExportGrafana(args) => commands::run_export_grafana(args),
+        Commands::BenchmarkRpc(args) => commands::run_benchmark_rpc(args).await,
         Commands::ExportOpenapi(args) => commands::run_export_openapi(args),
         Commands::HealthMatrix(args) => commands::run_health_matrix(args).await,
         Commands::TopConsumers(args) => commands::run_top_consumers(args).await,
