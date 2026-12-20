@@ -8,6 +8,7 @@ use super::{
     resolve_rpc_url, resolve_threshold_config, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE,
 };
 use crate::args::{StorageScanOptions, TopConsumersArgs};
+use crate::commands::output::write_output;
 
 pub(super) async fn scan_entries(
     id: &str,
@@ -74,7 +75,7 @@ pub async fn run_top_consumers(args: TopConsumersArgs) -> i32 {
             .cmp(&left.byte_size)
             .then_with(|| left.key_identifier.cmp(&right.key_identifier))
     });
-    let output = ConsumersReport {
+    let output_data = ConsumersReport {
         contract_id: &report.contract_id,
         total_entries: entries.len(),
         total_bytes,
@@ -92,33 +93,42 @@ pub async fn run_top_consumers(args: TopConsumersArgs) -> i32 {
             })
             .collect(),
     };
-    if args.format == "json" {
-        match serde_json::to_string_pretty(&output) {
-            Ok(json) => println!("{json}"),
+    
+    let output_text = if args.format == "json" {
+        match serde_json::to_string_pretty(&output_data) {
+            Ok(json) => json,
             Err(_) => {
                 eprintln!("Error: report serialization failed");
                 return EXIT_RPC_FAILURE;
             }
         }
     } else {
-        println!(
-            "Contract {} — {} resolved entries, {} bytes",
-            output.contract_id, output.total_entries, output.total_bytes
-        );
-        println!(
-            "{:<32} {:>12} {:>9}  Storage share",
+        let mut buffer = String::new();
+        buffer.push_str(&format!(
+            "Contract {} — {} resolved entries, {} bytes\n",
+            output_data.contract_id, output_data.total_entries, output_data.total_bytes
+        ));
+        buffer.push_str(&format!(
+            "{:<32} {:>12} {:>9}  Storage share\n",
             "Entry", "XDR bytes", "Percent"
-        );
-        for entry in &output.entries {
+        ));
+        for entry in &output_data.entries {
             let bars = "#".repeat((entry.storage_percent / 5.0).round() as usize);
-            println!(
-                "{:<32} {:>12} {:>8.2}%  [{}]",
+            buffer.push_str(&format!(
+                "{:<32} {:>12} {:>8.2}%  [{}]\n",
                 entry.key_identifier.escape_default(),
                 entry.byte_size,
                 entry.storage_percent,
                 bars
-            );
+            ));
         }
+        buffer
+    };
+    
+    if let Err(error) = write_output(args.output.as_deref(), &output_text) {
+        eprintln!("Error writing output: {error}");
+        return EXIT_RPC_FAILURE;
     }
+    
     EXIT_OK
 }

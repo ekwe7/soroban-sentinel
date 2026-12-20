@@ -14,6 +14,7 @@ use ratatui::Terminal;
 use sentinel_core::{RiskLevel, TTLReport, ThresholdConfig};
 
 use crate::commands::scan::{EXIT_CRITICAL_OR_ARCHIVED, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN};
+use crate::formatters::JsonTTLReport;
 use crate::tui::{draw, App};
 
 /// Restores the terminal even if the event loop exits early or errors.
@@ -24,6 +25,17 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
     }
+}
+
+/// Exports the TTL report as JSON to a file.
+fn export_json_report(report: &TTLReport, output_path: Option<&str>) -> Result<String, String> {
+    let path = output_path.unwrap_or("ttl-report.json");
+    let json_report = JsonTTLReport::from(report);
+    let json = serde_json::to_string_pretty(&json_report)
+        .map_err(|e| format!("Failed to serialize report: {}", e))?;
+    std::fs::write(path, json)
+        .map_err(|e| format!("Failed to write {}: {}", path, e))?;
+    Ok(path.to_string())
 }
 
 /// Runs the interactive TUI and returns the CLI exit code for the scan result.
@@ -65,6 +77,9 @@ fn run_tui_inner(
             .draw(|frame| draw(frame, &mut app))
             .map_err(|error| format!("failed to draw TUI: {error}"))?;
 
+        // Tick the export message countdown on each draw
+        app.tick_export_message();
+
         if !event::poll(Duration::from_millis(250))
             .map_err(|error| format!("failed to poll terminal events: {error}"))?
         {
@@ -72,19 +87,49 @@ fn run_tui_inner(
         }
 
         match event::read().map_err(|error| format!("failed to read terminal event: {error}"))? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Up => app.move_up(),
-                KeyCode::Down => app.move_down(),
-                KeyCode::PageUp => app.page_up(),
-                KeyCode::PageDown => app.page_down(),
-                KeyCode::Tab => app.toggle_panel(),
-                KeyCode::BackTab => app.toggle_panel(),
-                KeyCode::Left => app.previous_sort_column(),
-                KeyCode::Right => app.next_sort_column(),
-                KeyCode::Char('s') | KeyCode::Char('S') => app.toggle_sort_direction(),
-                _ => {}
-            },
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                // Handle search input mode
+                if app.search_active {
+                    match key.code {
+                        KeyCode::Char(c) => app.push_search_char(c),
+                        KeyCode::Backspace => app.pop_search_char(),
+                        KeyCode::Enter => app.exit_search(),
+                        KeyCode::Esc => app.clear_search(),
+                        _ => {}
+                    }
+                } else {
+                    // Normal command mode
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Esc => {
+                            if !app.search_query.is_empty() {
+                                app.clear_search();
+                            } else {
+                                break;
+                            }
+                        }
+                        KeyCode::Up => app.move_up(),
+                        KeyCode::Down => app.move_down(),
+                        KeyCode::PageUp => app.page_up(),
+                        KeyCode::PageDown => app.page_down(),
+                        KeyCode::Tab => app.toggle_panel(),
+                        KeyCode::BackTab => app.toggle_panel(),
+                        KeyCode::Left => app.previous_sort_column(),
+                        KeyCode::Right => app.next_sort_column(),
+                        KeyCode::Char('s') | KeyCode::Char('S') => app.toggle_sort_direction(),
+                        KeyCode::Char('f') | KeyCode::Char('F') => app.cycle_filter(),
+                        KeyCode::Char('/') => app.enter_search(),
+                        KeyCode::Char('e') | KeyCode::Char('E') => {
+                            // Export JSON
+                            match export_json_report(&app.report, None) {
+                                Ok(path) => app.set_export_message(format!("✓ Exported to {}", path)),
+                                Err(error) => app.set_export_message(format!("✗ Export failed: {}", error)),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // A redraw is enough to reflow widgets to the new terminal size.
             Event::Resize(_, _) => {}
             _ => {}

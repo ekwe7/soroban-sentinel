@@ -263,7 +263,7 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
             base_fee_stroops,
             initial_data,
         )?;
-        let simulation = simulate_transaction(&http_client, &rpc_url, &initial_envelope).await?;
+        let simulation = simulate_transaction(&http_client, &rpc_url, &initial_envelope, args.resource_leeway).await?;
         let resource_fee_stroops = simulation
             .min_resource_fee
             .ok_or_else(|| {
@@ -496,17 +496,34 @@ async fn simulate_transaction(
     client: &reqwest::Client,
     rpc_url: &str,
     envelope: &TransactionEnvelope,
+    resource_leeway: Option<u8>,
 ) -> Result<SimulationResult, BundleCommandError> {
     let transaction_xdr = envelope
         .to_xdr_base64(Limits::none())
         .map_err(|error| BundleCommandError::Invalid(error.to_string()))?;
+    
+    let mut params = serde_json::json!({
+        "transaction": transaction_xdr
+    });
+    
+    // Apply resource leeway if specified
+    if let Some(leeway_percent) = resource_leeway {
+        if leeway_percent > 0 {
+            // Calculate instruction leeway as u32
+            // The RPC accepts instructionLeeway as an additional instruction count
+            // We'll use a conservative approach: apply the percentage as extra instructions
+            // This is compatible with Soroban RPC's resourceConfig.instructionLeeway
+            params["resourceConfig"] = serde_json::json!({
+                "instructionLeeway": (leeway_percent as u64 * 10000) // Conservative scaling
+            });
+        }
+    }
+    
     let request = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "simulateTransaction",
-        "params": {
-            "transaction": transaction_xdr
-        }
+        "params": params
     });
     let response = client
         .post(rpc_url)
