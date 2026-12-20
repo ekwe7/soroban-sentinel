@@ -99,6 +99,15 @@ pub enum Commands {
 
     /// Discover a contract's dependency graph from ContractInstance storage references
     Deps(DepsArgs),
+
+    /// Explain a base64-encoded Soroban LedgerKey or ScVal XDR value.
+Explain(ExplainArgs),
+
+/// Export a configurable Grafana dashboard JSON document.
+ExportGrafana(ExportGrafanaArgs),
+
+/// Benchmark one or two Soroban RPC endpoints.
+BenchmarkRpc(BenchmarkArgs),
 }
 
 /// Command-line arguments for `sentinel deps`.
@@ -1259,4 +1268,59 @@ pub struct EventsArgs {
     pub rpc_url: Option<String>,
     #[arg(long, default_value = "testnet")]
     pub network: String,
+}
+
+
+
+
+/// Arguments for `sentinel explain`.
+#[derive(Args, Debug, Clone)]
+pub struct ExplainArgs {
+    /// Base64-encoded LedgerKey or ScVal XDR.
+    #[arg(value_name = "BASE64_XDR")]
+    pub xdr: String,
+
+    /// Output format.
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
+}
+
+/// Arguments for `sentinel export-grafana`.
+#[derive(Args, Debug, Clone)]
+pub struct ExportGrafanaArgs {
+    /// Grafana datasource UID.
+    #[arg(long, default_value = "prometheus")]
+    pub datasource_uid: String,
+
+    /// Dashboard title.
+    #[arg(long, default_value = "Soroban Sentinel")]
+    pub title: String,
+
+    /// Warning threshold in ledgers.
+    #[arg(long, default_value_t = 120_960)]
+    pub warning_ledgers: u32,
+
+    /// Critical threshold in ledgers.
+    #[arg(long, default_value_t = 40_320)]
+    pub critical_ledgers: u32,
+}
+
+/// Arguments for `sentinel benchmark-rpc`.
+#[derive(Args, Debug, Clone)]
+pub struct BenchmarkArgs {
+    /// Primary Soroban RPC URL.
+    #[arg(long, env = "SOROBAN_RPC_URL")]
+    pub rpc_url: String,
+
+    /// Optional second endpoint for side-by-side comparison.
+    #[arg(long)]
+    pub compare_rpc_url: Option<String>,
+
+    /// Number of benchmark requests per endpoint.
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub requests: u32,
+
+    /// Output format.
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
 }
