@@ -98,6 +98,8 @@ pub enum Commands {
 
     /// Inspect a Stellar Asset Contract's instance metadata, admin, and holder/allowance TTLs
     Sac(SacArgs),
+    /// Pin and verify fleet contract WASM hashes
+    UpgradeCheck(UpgradeCheckArgs),
 
     /// Discover a contract's dependency graph from ContractInstance storage references
     Deps(DepsArgs),
@@ -232,6 +234,20 @@ pub struct DoctorArgs {
     /// Print actionable remediation suggestions for failed checks
     #[arg(long = "fix-suggestions")]
     pub fix_suggestions: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct UpgradeCheckArgs {
+    #[arg(long, default_value = "sentinel.toml", value_name = "PATH")]
+    pub config: std::path::PathBuf,
+    #[arg(long, default_value = "sentinel.lock", value_name = "PATH")]
+    pub lockfile: std::path::PathBuf,
+    #[arg(long, conflicts_with = "update")]
+    pub init: bool,
+    #[arg(long)]
+    pub update: bool,
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
 }
 
 #[derive(Args, Debug, Clone)]
