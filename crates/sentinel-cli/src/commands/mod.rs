@@ -1,5 +1,8 @@
 //! CLI command execution modules.
 
+pub mod explain;
+pub mod export_grafana;
+pub mod benchmark_rpc;
 pub mod audit_keys;
 pub mod bump;
 pub mod bundle;
@@ -24,6 +27,9 @@ pub mod trace_route;
 #[cfg(feature = "tui")]
 pub mod tui;
 
+pub use explain::run_explain;
+pub use export_grafana::run_export_grafana;
+pub use benchmark_rpc::run_benchmark_rpc;
 pub use audit_keys::run_audit_keys;
 pub use bump::run_bump;
 pub use bundle::run_bundle;
