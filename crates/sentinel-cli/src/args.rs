@@ -116,9 +116,11 @@ pub struct DepsArgs {
     /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
-    /// Output format: text, json, mermaid, or dot
+    
+    /// Output format: text, json, mermaid, or dot 
     #[arg(long, default_value = "text", value_parser = ["text", "json", "mermaid", "dot"])]
     pub format: String,
+    
     /// Skip per-node TTL risk classification (and the latest-ledger lookup)
     #[arg(long = "no-ttl-risk")]
     pub no_ttl_risk: bool,
@@ -404,9 +406,21 @@ pub struct KeyDiffArgs {
     /// Later scan report
     #[arg(long, value_name = "SCAN_B.json")]
     pub after: std::path::PathBuf,
-    /// Output format
-    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        /// Output format
+    #[arg(
+        long,
+        default_value = "text",
+        value_parser = ["text", "json", "markdown"]
+    )]
     pub format: String,
+
+    /// Return a non-zero exit code when one or more keys were removed
+    #[arg(long = "fail-on-removed")]
+    pub fail_on_removed: bool,
+
+    /// Disable ANSI color codes in text output
+    #[arg(long = "no-color")]
+    pub no_color: bool,
     /// Disable ANSI color codes in text output
     #[arg(long = "no-color")]
     pub no_color: bool,

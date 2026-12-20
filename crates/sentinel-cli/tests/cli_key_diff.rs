@@ -72,6 +72,54 @@ fn key_diff_classifies_added_removed_modified_and_unchanged_keys() {
 }
 
 #[test]
+fn markdown_format_renders_key_change_summary() {
+    let (before, after) = create_reports_with_removed_key();
+
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["key-diff", "--before"])
+        .arg(&before)
+        .args(["--after"])
+        .arg(&after)
+        .args(["--format", "markdown"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("## Storage key changes"))
+        .stdout(predicates::str::contains("| Change | Identifier |"))
+        .stdout(predicates::str::contains("| Removed |"));
+}
+
+#[test]
+fn fail_on_removed_returns_nonzero_when_key_was_removed() {
+    let (before, after) = create_reports_with_removed_key();
+
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["key-diff", "--before"])
+        .arg(&before)
+        .args(["--after"])
+        .arg(&after)
+        .args(["--fail-on-removed"])
+        .assert()
+        .code(10);
+}
+
+#[test]
+fn fail_on_removed_does_not_fail_when_no_key_was_removed() {
+    let (before, after) = create_reports_without_removed_keys();
+
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["key-diff", "--before"])
+        .arg(&before)
+        .args(["--after"])
+        .arg(&after)
+        .args(["--fail-on-removed"])
+        .assert()
+        .success();
+}
+
+#[test]
 fn key_diff_reports_entries_without_recoverable_xdr_as_unresolved() {
     let before = path("unresolved-before");
     let after = path("unresolved-after");
