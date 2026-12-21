@@ -65,6 +65,8 @@ pub enum Commands {
 
     /// Audit contract storage placement, entry sizes, and cost-saving opportunities
     AuditKeys(AuditKeysArgs),
+    /// Inspect local WASM host-function imports offline
+    Explain(ExplainArgs),
     /// Generate a systemd or launchd service definition for autonomous watching
     InstallService(InstallServiceArgs),
 
@@ -336,6 +338,49 @@ pub struct WatchArgs {
         value_name = "WEBHOOK_URL"
     )]
     pub alert_teams: Option<String>,
+    /// Recipient email address for risk alerts
+    #[arg(
+        long = "alert-email-to",
+        env = "SENTINEL_ALERT_EMAIL_TO",
+        value_name = "EMAIL"
+    )]
+    pub alert_email_to: Option<String>,
+    /// Sender email address for risk alerts
+    #[arg(
+        long = "alert-email-from",
+        env = "SENTINEL_ALERT_EMAIL_FROM",
+        value_name = "EMAIL"
+    )]
+    pub alert_email_from: Option<String>,
+    /// SMTP host for outbound email alerts
+    #[arg(
+        long = "alert-smtp-host",
+        env = "SENTINEL_SMTP_HOST",
+        value_name = "HOST"
+    )]
+    pub alert_smtp_host: Option<String>,
+    /// SMTP port for outbound email alerts
+    #[arg(
+        long = "alert-smtp-port",
+        env = "SENTINEL_SMTP_PORT",
+        value_name = "PORT"
+    )]
+    pub alert_smtp_port: Option<u16>,
+    /// SMTP username for outbound email alerts
+    #[arg(
+        long = "alert-smtp-user",
+        env = "SENTINEL_SMTP_USER",
+        value_name = "USER"
+    )]
+    pub alert_smtp_user: Option<String>,
+    /// SMTP password for outbound email alerts
+    #[arg(
+        long = "alert-smtp-password",
+        env = "SENTINEL_SMTP_PASSWORD",
+        hide_env_values = true,
+        value_name = "PASSWORD"
+    )]
+    pub alert_smtp_password: Option<String>,
     /// Emit only state transitions and compact one-line heartbeat summaries
     #[arg(long = "summary-only")]
     pub summary_only: bool,
@@ -976,6 +1021,10 @@ pub struct AuditKeysArgs {
     #[arg(long = "temp-key-expr", value_name = "EXPR")]
     pub temp_key_expr: Vec<String>,
 
+    /// Filter inspected keys by inclusive `START..END` boundary range (repeatable)
+    #[arg(long = "key-range", value_name = "START..END")]
+    pub key_ranges: Vec<String>,
+
     /// Custom RPC request timeout in seconds
     #[arg(long = "rpc-timeout", value_name = "SECS")]
     pub rpc_timeout: Option<u64>,
@@ -1385,6 +1434,20 @@ pub struct HealthMatrixArgs {
     /// Write the report to this file instead of stdout (overwritten).
     #[arg(long, value_name = "PATH")]
     pub output: Option<std::path::PathBuf>,
+    /// Build an instance-to-WASM dependency graph across scanned contracts.
+    #[arg(long = "check-wasm-graph", default_value_t = false)]
+    pub check_wasm_graph: bool,
+}
+
+/// Command-line arguments for `sentinel explain`.
+#[derive(Args, Debug, Clone)]
+pub struct ExplainArgs {
+    /// Path to a local Soroban contract `.wasm` file to inspect offline.
+    #[arg(long, value_name = "PATH")]
+    pub wasm: std::path::PathBuf,
+    /// Output format: text or json
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
 
     /// Aggregate scanned fleet entries into an expiration distribution histogram.
     #[arg(long)]

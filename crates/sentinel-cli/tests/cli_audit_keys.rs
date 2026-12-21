@@ -91,6 +91,7 @@ async fn audit_keys_json_report_is_machine_readable() {
 }
 
 #[tokio::test]
+async fn audit_keys_filters_entries_by_key_range() {
 async fn audit_keys_include_and_exclude_patterns_filter_entries() {
     let mock = MockServer::start().await;
     let contract_id = [9u8; 32];
@@ -113,6 +114,8 @@ async fn audit_keys_include_and_exclude_patterns_filter_entries() {
             &contract,
             "--rpc-url",
             &mock.uri(),
+            "--key-range",
+            "zzz_a..zzz_z",
             "--include-pattern",
             "sym:inst*",
             "--exclude-pattern",
@@ -129,6 +132,11 @@ async fn audit_keys_include_and_exclude_patterns_filter_entries() {
 }
 
 #[test]
+fn audit_keys_rejects_invalid_key_range() {
+    let contract = stellar_strkey::Contract([9u8; 32]).to_string();
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["audit-keys", &contract, "--key-range", "z..a"])
 fn audit_keys_rejects_empty_key_pattern() {
     let contract = stellar_strkey::Contract([9u8; 32]).to_string();
     Command::cargo_bin("sentinel")
