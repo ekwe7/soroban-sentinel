@@ -17,6 +17,70 @@ use crate::error::{SentinelError, SentinelResult};
 use crate::ports::reader::{LatestLedgerInfo, LedgerReader, RawLedgerEntry};
 use crate::ports::simulator::SimulationEngine;
 
+
+/// Maximum number of transactions returned by one getTransactions page.
+pub const MAX_TRANSACTION_PAGE_LIMIT: u32 = 200;
+
+/// Request parameters for getTransactions.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTransactionsRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_ledger: Option<u32>,
+    pub pagination: TransactionPagination,
+}
+
+/// Cursor-based transaction pagination.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransactionPagination {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub limit: u32,
+}
+
+/// Typed transaction returned by Soroban RPC.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionRecord {
+    #[serde(default, alias = "hash")]
+    pub tx_hash: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub ledger: Option<u32>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub application_order: Option<u32>,
+    #[serde(default)]
+    pub fee_bump: Option<bool>,
+    #[serde(default)]
+    pub envelope_xdr: Option<String>,
+    #[serde(default)]
+    pub result_xdr: Option<String>,
+    #[serde(default)]
+    pub result_meta_xdr: Option<String>,
+    #[serde(default)]
+    pub diagnostic_events_xdr: Option<String>,
+    #[serde(default)]
+    pub paging_token: Option<String>,
+}
+
+/// A page of transaction history returned by getTransactions.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionPage {
+    #[serde(default)]
+    pub transactions: Vec<TransactionRecord>,
+    #[serde(default)]
+    pub latest_ledger: Option<u32>,
+    #[serde(default)]
+    pub latest_ledger_close_time: Option<String>,
+    #[serde(default)]
+    pub oldest_ledger: Option<u32>,
+    #[serde(default)]
+    pub oldest_ledger_close_time: Option<String>,
+}
+
 /// Maximum number of keys allowed in a single `getLedgerEntries` request by Soroban RPC.
 pub const MAX_KEYS_PER_REQUEST: usize = 200;
 
@@ -530,6 +594,60 @@ impl SorobanRpcClient {
         Ok(())
     }
 
+
+/// Fetch one page of transaction history.
+///
+/// The page size is bounded to prevent excessively large RPC responses.
+/// Supply the returned last transaction's paging token as `cursor` to
+/// request the next page.
+pub async fn get_transactions(
+    &self,
+    start_ledger: Option<u32>,
+    cursor: Option<String>,
+    limit: u32,
+) -> SentinelResult<TransactionPage> {
+    if limit == 0 {
+        return Err(SentinelError::SerializationError(
+            "Transaction page limit must be greater than zero".to_string(),
+        ));
+    }
+
+    let request = GetTransactionsRequest {
+        start_ledger,
+        pagination: TransactionPagination {
+            cursor,
+            limit: limit.min(MAX_TRANSACTION_PAGE_LIMIT),
+        },
+    };
+
+    self.send_rpc_request("getTransactions", request).await
+}
+
+/// Fetch a single transaction by its hexadecimal transaction hash.
+///
+/// Soroban RPC returns status NOT_FOUND when the transaction is not
+/// available. Optional transaction fields remain None in that case.
+pub async fn get_transaction(
+    &self,
+    transaction_hash: &str,
+) -> SentinelResult<TransactionRecord> {
+    let hash = transaction_hash.trim();
+
+    if hash.is_empty() {
+        return Err(SentinelError::SerializationError(
+            "Transaction hash must not be empty".to_string(),
+        ));
+    }
+
+    #[derive(Serialize)]
+    struct Params<'a> {
+        hash: &'a str,
+    }
+
+    self.send_rpc_request("getTransaction", Params { hash }).await
+}
+    
+    
     pub async fn get_health(&self) -> SentinelResult<crate::ports::reader::RpcHealth> {
         self.send_rpc_request("getHealth", serde_json::json!({}))
             .await
