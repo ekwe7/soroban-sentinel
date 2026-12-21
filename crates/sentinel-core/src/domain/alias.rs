@@ -188,6 +188,13 @@ impl AliasRegistry {
             .map(|(_, name)| name)
     }
 
+    /// Removes `alias` from the registry, returning its former target.
+    pub fn remove(&mut self, alias: &str) -> Result<String, AliasError> {
+        self.entries
+            .remove(alias)
+            .ok_or_else(|| AliasError::Unknown(alias.to_string()))
+    }
+
     /// Resolves `target` to a contract ID. A valid `C...` strkey passes
     /// straight through; otherwise `target` is looked up as an alias.
     pub fn resolve(&self, target: &str) -> Result<String, AliasError> {

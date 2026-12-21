@@ -81,6 +81,7 @@ async fn main() {
         Commands::PrunePlan(args) => commands::run_prune_plan(args).await,
         Commands::Bundle(args) => commands::run_bundle(args).await,
         Commands::AuditKeys(args) => commands::run_audit_keys(args).await,
+        Commands::Alias(args) => commands::run_alias(args),
         Commands::Bump(args) => commands::run_bump(args).await,
         Commands::Network(args) => commands::run_network(args).await,
         Commands::Restore(args) => commands::run_restore(args).await,

@@ -120,6 +120,9 @@ pub struct ThresholdConfig {
     /// Optional threshold override for `Durability::Persistent` entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent: Option<ThresholdOverride>,
+    /// Optional threshold override for `Durability::Temporary` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary: Option<ThresholdOverride>,
 }
 
 impl ThresholdConfig {
@@ -131,6 +134,7 @@ impl ThresholdConfig {
             instance: None,
             code: None,
             persistent: None,
+            temporary: None,
         }
     }
 
@@ -168,13 +172,19 @@ impl ThresholdConfig {
             Durability::Instance => self.instance,
             Durability::Code => self.code,
             Durability::Persistent => self.persistent,
-            Durability::Temporary => None,
+            Durability::Temporary => self.temporary,
         };
 
         match override_cfg {
             Some(ov) => ThresholdConfig::new(ov.warning_ledgers, ov.critical_ledgers),
             None => ThresholdConfig::new(self.warning_ledgers, self.critical_ledgers),
         }
+    }
+
+    /// Sets an optional threshold override for `Durability::Temporary` entries.
+    pub fn with_temporary_override(mut self, override_cfg: ThresholdOverride) -> Self {
+        self.temporary = Some(override_cfg);
+        self
     }
 
     /// Validates that global thresholds and all configured per-durability overrides
@@ -195,6 +205,9 @@ impl ThresholdConfig {
         if let Some(ov) = self.persistent {
             validate_threshold_bounds(Some("persistent"), ov.warning_ledgers, ov.critical_ledgers)?;
         }
+        if let Some(ov) = self.temporary {
+            validate_threshold_bounds(Some("temporary"), ov.warning_ledgers, ov.critical_ledgers)?;
+        }
         Ok(())
     }
 }
@@ -207,6 +220,7 @@ impl Default for ThresholdConfig {
             instance: None,
             code: None,
             persistent: None,
+            temporary: None,
         }
     }
 }

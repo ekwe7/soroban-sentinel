@@ -260,8 +260,8 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         return EXIT_INVALID_ARGS;
     }
     let format = args.scan.format.to_ascii_lowercase();
-    if !matches!(format.as_str(), "json" | "text") {
-        eprintln!("Error: --format must be text or json");
+    if !matches!(format.as_str(), "json" | "text" | "ndjson") {
+        eprintln!("Error: --format must be text, json, or ndjson");
         return EXIT_INVALID_ARGS;
     }
     let window = match args
@@ -421,6 +421,25 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
     let mut iterations = 0;
     let mut failures = 0;
     loop {
+        iteration += 1;
+        match usecase.execute_with_keys(request.clone()).await {
+            Ok((report, keys)) => {
+                if format == "ndjson" {
+                    for entry in crate::formatters::build_ndjson_entries(&report) {
+                        if let Ok(line) = serde_json::to_string(&entry) {
+                            println!("{}", line);
+                        }
+                    }
+                } else {
+                    let output = if format == "json" {
+                        render_json(&report)
+                    } else {
+                        Ok(render_text_with_options(&report, args.scan.no_color))
+                    };
+                    match output {
+                        Ok(output) => println!("{}", output),
+                        Err(error) => eprintln!("Watch report failed: {}", error),
+                    }
         iterations += 1;
         let mut succeeded = false;
         let mut summary = Vec::new();

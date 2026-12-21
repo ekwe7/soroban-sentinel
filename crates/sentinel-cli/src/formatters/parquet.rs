@@ -22,10 +22,13 @@ fn parquet_error(context: &str, err: impl std::fmt::Display) -> SentinelError {
 /// Serializes a scan report as Parquet bytes (one row per storage entry).
 pub fn render_parquet(report: &TTLReport) -> SentinelResult<Vec<u8>> {
     let rows = build_tabular_rows(report)?;
-    let (schema, batch) = build_batch(&rows)?;
+    render_parquet_rows(&rows)
+}
 
-    // No compression codecs are enabled in this feature, so keep the file
-    // uncompressed instead of relying on an optional codec being present.
+/// Serializes pre-built tabular rows as a single Parquet file.
+pub fn render_parquet_rows(rows: &[TabularRow]) -> SentinelResult<Vec<u8>> {
+    let (schema, batch) = build_batch(rows)?;
+
     let properties = WriterProperties::builder()
         .set_compression(Compression::UNCOMPRESSED)
         .build();
@@ -38,9 +41,6 @@ pub fn render_parquet(report: &TTLReport) -> SentinelResult<Vec<u8>> {
     writer
         .finish()
         .map_err(|e| parquet_error("finish Parquet output", e))?;
-
-    // `into_inner` flushes again and errors once the writer is finished; the
-    // finalized bytes are already available through the underlying buffer.
     Ok(writer.inner_mut().clone())
 }
 

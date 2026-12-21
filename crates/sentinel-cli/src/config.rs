@@ -7,7 +7,7 @@ use std::path::Path;
 use sentinel_core::adapters::{
     derive_persistent_symbol_key, derive_persistent_xdr_key, parse_contract_id,
 };
-use sentinel_core::domain::DEFAULT_WARNING_LEDGERS;
+use sentinel_core::domain::{DEFAULT_WARNING_LEDGERS, ThresholdOverride};
 use sentinel_core::usecases::ScanRequest;
 use serde::Deserialize;
 
@@ -32,6 +32,8 @@ struct Defaults {
     #[serde(alias = "threshold")]
     warning_threshold: Option<u32>,
     critical_threshold: Option<u32>,
+    #[serde(default)]
+    durability_thresholds: Option<DurabilityThresholdsToml>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +48,30 @@ struct Contract {
     #[serde(alias = "threshold")]
     warning_threshold: Option<u32>,
     critical_threshold: Option<u32>,
+    #[serde(default)]
+    durability_thresholds: Option<DurabilityThresholdsToml>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurabilityThresholdToml {
+    #[serde(alias = "warning_ledgers", default)]
+    warning_threshold: Option<u32>,
+    #[serde(alias = "critical_ledgers", default)]
+    critical_threshold: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurabilityThresholdsToml {
+    #[serde(default)]
+    instance: Option<DurabilityThresholdToml>,
+    #[serde(default)]
+    code: Option<DurabilityThresholdToml>,
+    #[serde(default)]
+    persistent: Option<DurabilityThresholdToml>,
+    #[serde(default)]
+    temporary: Option<DurabilityThresholdToml>,
 }
 
 pub struct ManifestScan {
@@ -68,6 +94,51 @@ pub fn load_manifest(path: &Path, rpc_env: Option<&str>) -> Result<ManifestScan,
         })
         .map_err(|error| format!("{}: {error}", path.display()))?;
     parse_manifest(&bytes, rpc_env).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+
+fn convert_durability_override(
+    entry: &DurabilityThresholdToml,
+) -> Result<Option<ThresholdOverride>, String> {
+    let Some(warning) = entry.warning_threshold else {
+        return Ok(None);
+    };
+    let cfg = resolve_threshold_config(warning, entry.critical_threshold)
+        .map_err(|error| format!("durability threshold: {error}"))?;
+    Ok(Some(
+        ThresholdOverride::try_new(cfg.warning_ledgers, cfg.critical_ledgers)
+            .map_err(|error| format!("durability threshold: {error}"))?,
+    ))
+}
+
+fn apply_durability_thresholds(
+    cfg: &mut sentinel_core::domain::ThresholdConfig,
+    entry: &Option<DurabilityThresholdsToml>,
+) -> Result<(), String> {
+    let Some(dt) = entry else {
+        return Ok(());
+    };
+    if let Some(t) = &dt.instance {
+        if let Some(ov) = convert_durability_override(t)? {
+            cfg.instance = Some(ov);
+        }
+    }
+    if let Some(t) = &dt.code {
+        if let Some(ov) = convert_durability_override(t)? {
+            cfg.code = Some(ov);
+        }
+    }
+    if let Some(t) = &dt.persistent {
+        if let Some(ov) = convert_durability_override(t)? {
+            cfg.persistent = Some(ov);
+        }
+    }
+    if let Some(t) = &dt.temporary {
+        if let Some(ov) = convert_durability_override(t)? {
+            cfg.temporary = Some(ov);
+        }
+    }
+    Ok(())
 }
 
 fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, String> {
@@ -99,7 +170,9 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
     let warning = defaults
         .warning_threshold
         .unwrap_or(DEFAULT_WARNING_LEDGERS);
-    resolve_threshold_config(warning, defaults.critical_threshold)
+    let mut default_thresholds = resolve_threshold_config(warning, defaults.critical_threshold)
+        .map_err(|error| format!("defaults: {error}"))?;
+    apply_durability_thresholds(&mut default_thresholds, &defaults.durability_thresholds)
         .map_err(|error| format!("defaults: {error}"))?;
 
     let contracts = raw
@@ -116,10 +189,16 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
                     .try_into()
                     .map_err(|e: toml::de::Error| e.to_string())?;
                 let id = parse_contract_id(&contract.id).map_err(|e| e.to_string())?;
-                let thresholds = resolve_threshold_config(
-                    contract.warning_threshold.unwrap_or(warning),
-                    contract.critical_threshold.or(defaults.critical_threshold),
-                )?;
+                let contract_warning = contract.warning_threshold.unwrap_or(warning);
+                let contract_critical = contract.critical_threshold.or(defaults.critical_threshold);
+                let mut thresholds = resolve_threshold_config(contract_warning, contract_critical)
+                    .map_err(|error| error.to_string())?;
+                thresholds.instance = default_thresholds.instance;
+                thresholds.code = default_thresholds.code;
+                thresholds.persistent = default_thresholds.persistent;
+                thresholds.temporary = default_thresholds.temporary;
+                apply_durability_thresholds(&mut thresholds, &contract.durability_thresholds)
+                    .map_err(|error| error.to_string())?;
                 for key in &contract.keys {
                     derive_persistent_symbol_key(&id, key)
                         .map_err(|error| format!("keys entry {key:?}: {error}"))?;

@@ -44,6 +44,8 @@ pub enum Commands {
     /// Monitor a contract or fleet and notify configured incident providers
     Watch(Box<WatchArgs>),
 
+    /// Manage the local contract alias registry
+    Alias(AliasArgs),
     /// Validate and dispatch a synthetic test alert
     AlertTest(AlertTestArgs),
 
@@ -944,8 +946,12 @@ pub struct CheckArgs {
     pub config: std::path::PathBuf,
 
     /// Report format
-    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    #[arg(long, default_value = "text", value_name = "FORMAT")]
     pub format: String,
+
+    /// Output file for parquet export (required with --format parquet)
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<std::path::PathBuf>,
 
     /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
     #[arg(long = "no-color")]
@@ -1056,7 +1062,19 @@ pub struct AuditKeysArgs {
 pub struct BumpArgs {
     /// Contract address whose selected entries will be extended.
     #[arg(value_name = "CONTRACT_ID")]
-    pub contract_id: String,
+    pub contract_id: Option<String>,
+
+    /// Automatically plan and extend at-risk entries across a fleet manifest.
+    #[arg(long = "auto-plan")]
+    pub auto_plan: bool,
+
+    /// Path to the fleet manifest used by --auto-plan.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+
+    /// Maximum total budget in stroops for --auto-plan.
+    #[arg(long = "max-budget-stroops", value_name = "STROOPS")]
+    pub max_budget_stroops: Option<i64>,
 
     /// Persistent storage key symbol (repeatable).
     #[arg(long = "key", value_name = "SYMBOL")]
@@ -1466,4 +1484,55 @@ pub struct EventsArgs {
     pub rpc_url: Option<String>,
     #[arg(long, default_value = "testnet")]
     pub network: String,
+}
+
+
+/// Command-line arguments for `sentinel alias`.
+#[derive(Args, Debug, Clone)]
+pub struct AliasArgs {
+    /// Path to the alias registry TOML file (also honored via SENTINEL_ALIASES).
+    #[arg(long, value_name = "PATH", env = "SENTINEL_ALIASES")]
+    pub aliases: Option<std::path::PathBuf>,
+
+    #[command(subcommand)]
+    pub command: AliasCommand,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AliasCommand {
+    /// Register a new alias for a contract strkey.
+    Add {
+        /// Alias name (1-64 chars: letters, digits, '-', '_'; starts with letter/digit).
+        alias: String,
+        /// Target `C...` contract strkey.
+        target: String,
+    },
+    /// Remove a registered alias.
+    Remove {
+        /// Alias name to remove.
+        alias: String,
+    },
+    /// List registered aliases.
+    List {
+        /// Output format.
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
+    /// Export the alias registry as JSON or TOML.
+    Export {
+        /// Destination file. When omitted, writes to stdout.
+        #[arg(long, value_name = "PATH")]
+        output: Option<std::path::PathBuf>,
+        /// Output format.
+        #[arg(long, default_value = "json", value_parser = ["json", "toml"])]
+        format: String,
+    },
+    /// Import aliases from a JSON or TOML file.
+    Import {
+        /// Source file to import.
+        path: std::path::PathBuf,
+        /// Overwrite existing aliases and targets on conflict.
+        #[arg(long)]
+        overwrite: bool,
+    },
 }
