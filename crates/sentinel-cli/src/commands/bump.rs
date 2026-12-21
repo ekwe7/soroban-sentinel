@@ -21,7 +21,7 @@ use crate::commands::scan::{resolve_rpc_url, EXIT_INVALID_ARGS, EXIT_RPC_FAILURE
 const GET_TRANSACTION_MAX_ATTEMPTS: usize = 60;
 const GET_TRANSACTION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-pub async fn run_bump(args: BumpArgs) -> i32 {
+pub async fn run_bump(mut args: BumpArgs) -> i32 {
     if args.extend_to == 0 {
         eprintln!("Error: --extend-to must be greater than 0");
         return EXIT_INVALID_ARGS;
@@ -29,6 +29,9 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
     if args.submit && args.max_fee.is_none() {
         eprintln!("Error: --max-fee is required with --submit");
         return EXIT_INVALID_ARGS;
+    }
+    if let Err(code) = crate::commands::scan::resolve_alias(&mut args.contract_id) {
+        return code;
     }
 
     let rpc_url = match resolve_rpc_url(&args.network, args.rpc_url.as_deref()) {

@@ -1,9 +1,4 @@
-//! CLI integration tests for the local contract alias registry.
-//!
-//! All tests are offline. A resolved target is proven by the scan getting past
-//! validation and failing only on the unreachable RPC (exit code 11).
-
-use assert_cmd::Command;
+﻿use assert_cmd::Command;
 use predicates::prelude::*;
 use std::path::PathBuf;
 
@@ -11,6 +6,10 @@ const UNREACHABLE_RPC: &str = "http://127.0.0.1:1";
 
 fn strkey(n: u8) -> String {
     stellar_strkey::Contract([n; 32]).to_string()
+}
+
+fn account_strkey(n: u8) -> String {
+    stellar_strkey::ed25519::PublicKey([n; 32]).to_string()
 }
 
 fn alias_file(test: &str, body: &str) -> PathBuf {
@@ -65,7 +64,7 @@ fn typo_suggests_the_closest_alias() {
         .assert()
         .code(10)
         .stderr(predicate::str::contains("Invalid contract address"))
-        .stderr(predicate::str::contains("did you mean `treasury`?"));
+        .stderr(predicate::str::contains("did you mean 	reasury?"));
 }
 
 #[test]
@@ -98,4 +97,195 @@ fn alias_file_with_invalid_target_is_rejected() {
         .assert()
         .code(10)
         .stderr(predicate::str::contains("not a valid contract strkey"));
+}
+
+fn assert_alias_resolves(cmd: &mut Command) {
+    cmd.assert()
+        .code(11)
+        .stderr(predicate::str::contains("Invalid contract address").not())
+        .stderr(predicate::str::contains("did you mean").not());
+}
+
+fn assert_typo_suggested(cmd: &mut Command) {
+    cmd.assert()
+        .code(10)
+        .stderr(predicate::str::contains("Invalid contract address"))
+        .stderr(predicate::str::contains("did you mean 	reasury?"));
+}
+
+#[test]
+fn bump_resolves_alias_before_strkey_validation() {
+    let file = default_aliases("bump");
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.env("SENTINEL_ALIASES", &file).args([
+        "bump",
+        "treasury",
+        "--extend-to",
+        "100",
+        "--source-account",
+        &account_strkey(7),
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_alias_resolves(&mut cmd);
+
+    let mut bad = Command::cargo_bin("sentinel").unwrap();
+    bad.env("SENTINEL_ALIASES", &file).args([
+        "bump",
+        "treasuri",
+        "--extend-to",
+        "100",
+        "--source-account",
+        &account_strkey(7),
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_typo_suggested(&mut bad);
+}
+
+#[test]
+fn restore_resolves_alias_before_strkey_validation() {
+    let file = default_aliases("restore");
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.env("SENTINEL_ALIASES", &file).args([
+        "restore",
+        "treasury",
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_alias_resolves(&mut cmd);
+
+    let mut bad = Command::cargo_bin("sentinel").unwrap();
+    bad.env("SENTINEL_ALIASES", &file)
+        .args(["restore", "treasuri", "--rpc-url", UNREACHABLE_RPC]);
+    assert_typo_suggested(&mut bad);
+}
+
+#[test]
+fn bundle_resolves_alias_before_strkey_validation() {
+    let file = default_aliases("bundle");
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.env("SENTINEL_ALIASES", &file).args([
+        "bundle",
+        "--contract",
+        "treasury",
+        "--source-account",
+        &account_strkey(7),
+        "--extend-by",
+        "100",
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_alias_resolves(&mut cmd);
+
+    let mut bad = Command::cargo_bin("sentinel").unwrap();
+    bad.env("SENTINEL_ALIASES", &file).args([
+        "bundle",
+        "--contract",
+        "treasuri",
+        "--source-account",
+        &account_strkey(7),
+        "--extend-by",
+        "100",
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_typo_suggested(&mut bad);
+}
+
+#[test]
+fn forecast_resolves_alias_before_strkey_validation() {
+    let file = default_aliases("forecast");
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.env("SENTINEL_ALIASES", &file).args([
+        "forecast",
+        "treasury",
+        "--extend-to",
+        "100",
+        "--source",
+        &account_strkey(7),
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_alias_resolves(&mut cmd);
+
+    let mut bad = Command::cargo_bin("sentinel").unwrap();
+    bad.env("SENTINEL_ALIASES", &file).args([
+        "forecast",
+        "treasuri",
+        "--extend-to",
+        "100",
+        "--source",
+        &account_strkey(7),
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_typo_suggested(&mut bad);
+}
+
+#[test]
+fn audit_keys_resolves_alias_before_strkey_validation() {
+    let file = default_aliases("audit-keys");
+    let mut cmd = Command::cargo_bin("sentinel").unwrap();
+    cmd.env("SENTINEL_ALIASES", &file)
+        .args(["audit-keys", "treasury", "--rpc-url", UNREACHABLE_RPC]);
+    assert_alias_resolves(&mut cmd);
+
+    let mut bad = Command::cargo_bin("sentinel").unwrap();
+    bad.env("SENTINEL_ALIASES", &file)
+        .args(["audit-keys", "treasuri", "--rpc-url", UNREACHABLE_RPC]);
+    assert_typo_suggested(&mut bad);
+}
+
+#[test]
+fn direct_strkey_still_works_for_newly_supported_commands() {
+    let file = default_aliases("direct-new");
+    let c = strkey(9);
+    let src = account_strkey(7);
+
+    let mut bump = Command::cargo_bin("sentinel").unwrap();
+    bump.env("SENTINEL_ALIASES", &file).args([
+        "bump",
+        &c,
+        "--extend-to",
+        "100",
+        "--source-account",
+        &src,
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_alias_resolves(&mut bump);
+
+    let mut restore = Command::cargo_bin("sentinel").unwrap();
+    restore
+        .env("SENTINEL_ALIASES", &file)
+        .args(["restore", &c, "--rpc-url", UNREACHABLE_RPC]);
+    assert_alias_resolves(&mut restore);
+
+    let mut bundle = Command::cargo_bin("sentinel").unwrap();
+    bundle.env("SENTINEL_ALIASES", &file).args([
+        "bundle",
+        "--contract",
+        &c,
+        "--source-account",
+        &src,
+        "--extend-by",
+        "100",
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_alias_resolves(&mut bundle);
+
+    let mut forecast = Command::cargo_bin("sentinel").unwrap();
+    forecast.env("SENTINEL_ALIASES", &file).args([
+        "forecast",
+        &c,
+        "--extend-to",
+        "100",
+        "--source",
+        &src,
+        "--rpc-url",
+        UNREACHABLE_RPC,
+    ]);
+    assert_alias_resolves(&mut forecast);
 }
