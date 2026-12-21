@@ -17,6 +17,10 @@ pub struct Cli {
     #[arg(long = "otlp-endpoint", global = true, value_name = "URL")]
     pub otlp_endpoint: Option<String>,
 
+    /// Suppress verbose output (currently honored by `watch`)
+    #[arg(long, global = true)]
+    pub quiet: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -377,6 +381,12 @@ pub struct WatchArgs {
         value_name = "PASSWORD"
     )]
     pub alert_smtp_password: Option<String>,
+    /// Emit only state transitions and compact one-line heartbeat summaries
+    #[arg(long = "summary-only")]
+    pub summary_only: bool,
+    /// Set from the global --quiet flag; behaves like --summary-only
+    #[arg(skip)]
+    pub quiet: bool,
 }
 
 impl std::fmt::Debug for WatchArgs {
@@ -421,6 +431,14 @@ pub struct InitArgs {
     /// Target Stellar network
     #[arg(long, default_value = "testnet", value_name = "NETWORK")]
     pub network: String,
+
+    /// RPC endpoint override
+    #[arg(long, value_name = "URL")]
+    pub rpc_url: Option<String>,
+
+    /// Discover persistent symbol keys from live contract WASM
+    #[arg(long)]
+    pub discover: bool,
 
     /// Contract ID to include (repeatable)
     #[arg(long = "contract", value_name = "ID")]
@@ -833,9 +851,15 @@ pub struct BundleArgs {
 /// Command-line arguments for the `sentinel restore` command.
 #[derive(Args, Debug, Clone)]
 pub struct RestoreArgs {
-    /// Target Soroban smart contract address (C... Strkey format)
-    #[arg(value_name = "CONTRACT_ID")]
-    pub contract_id: String,
+    /// Target Soroban smart contract address (C... Strkey format).
+    /// Optional when --from-report is supplied.
+    #[arg(value_name = "CONTRACT_ID", required_unless_present = "from_report")]
+    pub contract_id: Option<String>,
+
+    /// Path to a saved JSON TTL report (scan --format json or check --format json).
+    /// When provided, restores all archived entries from the report.
+    #[arg(long = "from-report", value_name = "PATH")]
+    pub from_report: Option<std::path::PathBuf>,
 
     /// Persistent storage key symbol to restore (can be specified multiple times)
     #[arg(long = "key", value_name = "SYMBOL")]
@@ -868,6 +892,10 @@ pub struct RestoreArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+
+    /// Submit signed transaction(s) to the network (requires explicit confirmation)
+    #[arg(long)]
+    pub submit: bool,
 }
 
 /// Command-line arguments for a one-shot manifest check.
@@ -1214,7 +1242,7 @@ mod tests {
         let defaults = Cli::parse_from(["sentinel", "restore", contract]);
         match defaults.command {
             Commands::Restore(restore) => {
-                assert_eq!(restore.contract_id, contract);
+                assert_eq!(restore.contract_id.as_deref(), Some(contract));
                 assert!(restore.key.is_empty());
                 assert!(restore.key_xdr.is_empty());
                 assert!(restore.key_expr.is_empty());
@@ -1248,6 +1276,7 @@ mod tests {
         ]);
         match custom.command {
             Commands::Restore(restore) => {
+                assert_eq!(restore.contract_id.as_deref(), Some(contract));
                 assert_eq!(restore.key, vec!["ADMIN"]);
                 assert_eq!(restore.key_xdr, vec!["AAAAFA=="]);
                 assert_eq!(restore.key_expr, vec!["sym:Balance"]);
