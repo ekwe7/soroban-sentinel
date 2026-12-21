@@ -114,8 +114,11 @@ struct RestoreOutput {
 }
 
 /// Executes the restore command and returns the CLI exit code.
-pub async fn run_restore(args: RestoreArgs) -> i32 {
+pub async fn run_restore(mut args: RestoreArgs) -> i32 {
     let format = args.format.clone();
+    if let Err(code) = crate::commands::scan::resolve_alias(&mut args.contract_id) {
+        return code;
+    }
     match run_restore_inner(args).await {
         Ok(output) => {
             let rendered = if format == "json" {

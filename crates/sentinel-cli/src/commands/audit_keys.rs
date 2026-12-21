@@ -73,7 +73,7 @@ fn render_text(report: &StorageAuditReport) -> String {
     out
 }
 
-pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
+pub async fn run_audit_keys(mut args: AuditKeysArgs) -> i32 {
     if let Some(timeout) = args.rpc_timeout {
         if !(1..=120).contains(&timeout) {
             eprintln!("Error: --rpc-timeout must be between 1 and 120 seconds");
@@ -85,6 +85,10 @@ pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
             eprintln!("Error: --rpc-max-retries must be between 0 and 10");
             return EXIT_INVALID_ARGS;
         }
+    }
+
+    if let Err(code) = crate::commands::scan::resolve_alias(&mut args.contract_id) {
+        return code;
     }
 
     let rpc_url = match resolve_rpc_url(&args.network, args.rpc_url.as_deref()) {

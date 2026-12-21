@@ -29,7 +29,10 @@ struct ForecastOutput {
     estimated_target_time_utc: Option<String>,
 }
 
-pub async fn run_forecast(args: ForecastArgs) -> i32 {
+pub async fn run_forecast(mut args: ForecastArgs) -> i32 {
+    if let Err(code) = crate::commands::scan::resolve_alias(&mut args.contract_id) {
+        return code;
+    }
     let source = match AccountStrkey::from_string(&args.source) {
         Ok(source) => source.0,
         Err(error) => {

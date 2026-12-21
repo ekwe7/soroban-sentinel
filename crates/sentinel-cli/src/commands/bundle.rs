@@ -122,6 +122,11 @@ pub async fn run_bundle(args: BundleArgs) -> i32 {
             }
         },
         Err(BundleCommandError::Invalid(message)) => {
+            if let Some(code) = message.strip_prefix("__exit_code__:") {
+                if let Ok(code) = code.parse::<i32>() {
+                    return code;
+                }
+            }
             eprintln!("Error: {message}");
             EXIT_INVALID_ARGS
         }
@@ -151,7 +156,7 @@ impl From<sentinel_core::error::SentinelError> for BundleCommandError {
     }
 }
 
-pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, BundleCommandError> {
+pub(crate) async fn run_bundle_inner(mut args: BundleArgs) -> Result<BundleOutput, BundleCommandError> {
     if args.extend_by == 0 {
         return Err(BundleCommandError::Invalid(
             "--extend-by must be greater than 0".to_string(),
@@ -161,6 +166,10 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
         return Err(BundleCommandError::Invalid(
             "--base-fee must be greater than 0".to_string(),
         ));
+    }
+    for contract_id in &mut args.contracts {
+        crate::commands::scan::resolve_alias(contract_id)
+            .map_err(|code| BundleCommandError::Invalid(format!("__exit_code__:{code}")))?;
     }
     let rpc_url = resolve_rpc_url(&args.network, args.rpc_url.as_deref())
         .map_err(BundleCommandError::Invalid)?;
@@ -412,7 +421,10 @@ fn merge_contract(
     keys: &[String],
     key_xdr: &[String],
 ) -> Result<(), BundleCommandError> {
-    let decoded = parse_contract_id(contract_id)?;
+    let mut contract_id = contract_id.to_string();
+    crate::commands::scan::resolve_alias(&mut contract_id)
+        .map_err(|code| BundleCommandError::Invalid(format!("__exit_code__:{code}")))?;
+    let decoded = parse_contract_id(&contract_id)?;
     let canonical_id = Contract(decoded).to_string();
     let target = match contracts
         .iter_mut()
