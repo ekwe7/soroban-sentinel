@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::args::HealthMatrixArgs;
 use crate::config::load_manifest;
 use sentinel_core::adapters::SorobanRpcClient;
-use sentinel_core::domain::RiskLevel;
+use sentinel_core::domain::{Durability, RiskLevel, WasmDependencyGraph};
 use sentinel_core::usecases::{ScanContractUseCase, TTLReport};
 
 /// TTL contributes 60 points, maximum entry-size headroom 20, and persistent
@@ -93,6 +93,15 @@ struct BaselineSummary {
     regressions: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WasmGraphSummary {
+    code_entries: usize,
+    instance_entries: usize,
+    orphaned_wasm_count: usize,
+    orphaned_contracts: Vec<String>,
+    total_rent_liability_stroops: u128,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct HealthReport {
     contracts: Vec<ContractRow>,
@@ -100,6 +109,8 @@ struct HealthReport {
     fleet_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<BaselineSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wasm_graph: Option<WasmGraphSummary>,
 }
 
 // BaselineSummary is output-only; accept and ignore it when a report that
@@ -118,6 +129,17 @@ impl<'de> Deserialize<'de> for BaselineSummary {
             regressions: Vec::new(),
         })
     }
+}
+
+fn contract_wasm_key(contract_id: &str) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (i, byte) in contract_id.as_bytes().iter().enumerate() {
+        key[i % 32] = key[i % 32]
+            .wrapping_add(*byte)
+            .wrapping_mul(31)
+            .wrapping_add(i as u8);
+    }
+    key
 }
 
 fn round2(value: f64) -> f64 {
@@ -194,30 +216,46 @@ fn delta_cell(row: &ContractRow, summary: &BaselineSummary) -> String {
 }
 
 fn summary_lines(report: &HealthReport) -> Vec<String> {
-    let Some(summary) = &report.baseline else {
-        return Vec::new();
-    };
-    let fmt = |value: Option<f64>| value.map(|v| format!("{v:.2}")).unwrap_or_else(na);
-    let signed = summary
-        .fleet_delta
-        .map(|v| format!("{v:+.2}"))
-        .unwrap_or_else(na);
-    let list = |items: &[String]| {
-        if items.is_empty() {
-            "none".to_string()
-        } else {
-            items.join(", ")
-        }
-    };
-    vec![
-        format!(
+    let mut lines = Vec::new();
+    if let Some(summary) = &report.baseline {
+        let fmt = |value: Option<f64>| value.map(|v| format!("{v:.2}")).unwrap_or_else(na);
+        let signed = summary
+            .fleet_delta
+            .map(|v| format!("{v:+.2}"))
+            .unwrap_or_else(na);
+        let list = |items: &[String]| {
+            if items.is_empty() {
+                "none".to_string()
+            } else {
+                items.join(", ")
+            }
+        };
+        lines.push(format!(
             "Fleet score: {} (baseline {}, delta {signed})",
             fmt(report.fleet_score),
             fmt(summary.fleet_score)
-        ),
-        format!("New contracts: {}", list(&summary.new_contracts)),
-        format!("Removed contracts: {}", list(&summary.removed_contracts)),
-    ]
+        ));
+        lines.push(format!("New contracts: {}", list(&summary.new_contracts)));
+        lines.push(format!(
+            "Removed contracts: {}",
+            list(&summary.removed_contracts)
+        ));
+    }
+    if let Some(wg) = &report.wasm_graph {
+        let orphans = if wg.orphaned_contracts.is_empty() {
+            "none".to_string()
+        } else {
+            wg.orphaned_contracts.join(", ")
+        };
+        lines.push(format!(
+            "WASM graph: {} code, {} instances, {} orphaned (orphans: {orphans}, rent liability: {} stroops/mo)",
+            wg.code_entries,
+            wg.instance_entries,
+            wg.orphaned_wasm_count,
+            wg.total_rent_liability_stroops
+        ));
+    }
+    lines
 }
 
 fn render_text(report: &HealthReport) -> String {
@@ -367,6 +405,8 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
     };
     let scan = ScanContractUseCase::new(SorobanRpcClient::new(fleet.rpc_url));
     let mut rows: Vec<ContractRow> = Vec::new();
+    let mut wasm_graph = args.check_wasm_graph.then(WasmDependencyGraph::new);
+    let mut hash_to_contract: HashMap<[u8; 32], String> = HashMap::new();
     let mut exit = 0;
     for contract in fleet.contracts {
         let contract_id = contract.request.contract_id_strkey.clone();
@@ -414,6 +454,100 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
                     }
                     _ => "n/a".into(),
                 };
+                if let Some(graph) = wasm_graph.as_mut() {
+                    let has_code = report
+                        .entries
+                        .iter()
+                        .any(|e| e.durability == Durability::Code && e.byte_size > 0);
+                    let has_instance = report
+                        .entries
+                        .iter()
+                        .any(|e| e.durability == Durability::Instance && e.byte_size > 0);
+                    let code_bytes: u128 = report
+                        .entries
+                        .iter()
+                        .filter(|e| e.durability == Durability::Code)
+                        .map(|e| e.byte_size as u128)
+                        .sum();
+                    let instance_bytes: u128 = report
+                        .entries
+                        .iter()
+                        .filter(|e| e.durability == Durability::Instance)
+                        .map(|e| e.byte_size as u128)
+                        .sum();
+                    let monthly_rent = |bytes: u128| -> u128 {
+                        match (args.rent_fee_per_kib, args.rent_denominator) {
+                            (Some(rate), Some(denominator)) => {
+                                let ledgers = (30.0 * 86400.0 / report.ledger_velocity_seconds)
+                                    .ceil() as u128;
+                                bytes
+                                    .saturating_mul(u128::from(rate))
+                                    .saturating_mul(ledgers)
+                                    .div_ceil(1024 * u128::from(denominator))
+                            }
+                            _ => 0,
+                        }
+                    };
+                    if has_code {
+                        let hash = contract_wasm_key(&contract_id);
+                        hash_to_contract.insert(hash, contract_id.clone());
+                        graph.register_code(hash, monthly_rent(code_bytes));
+                        if has_instance {
+                            let _ = graph.register_instance(
+                                &contract_id,
+                                hash,
+                                monthly_rent(instance_bytes),
+                            );
+                        }
+                    }
+                }
+                if let Some(graph) = wasm_graph.as_mut() {
+                    let has_code = report
+                        .entries
+                        .iter()
+                        .any(|e| e.durability == Durability::Code && e.byte_size > 0);
+                    let has_instance = report
+                        .entries
+                        .iter()
+                        .any(|e| e.durability == Durability::Instance && e.byte_size > 0);
+                    let code_bytes: u128 = report
+                        .entries
+                        .iter()
+                        .filter(|e| e.durability == Durability::Code)
+                        .map(|e| e.byte_size as u128)
+                        .sum();
+                    let instance_bytes: u128 = report
+                        .entries
+                        .iter()
+                        .filter(|e| e.durability == Durability::Instance)
+                        .map(|e| e.byte_size as u128)
+                        .sum();
+                    let monthly_rent = |bytes: u128| -> u128 {
+                        match (args.rent_fee_per_kib, args.rent_denominator) {
+                            (Some(rate), Some(denominator)) => {
+                                let ledgers = (30.0 * 86400.0 / report.ledger_velocity_seconds)
+                                    .ceil() as u128;
+                                bytes
+                                    .saturating_mul(u128::from(rate))
+                                    .saturating_mul(ledgers)
+                                    .div_ceil(1024 * u128::from(denominator))
+                            }
+                            _ => 0,
+                        }
+                    };
+                    if has_code {
+                        let hash = contract_wasm_key(&contract_id);
+                        hash_to_contract.insert(hash, contract_id.clone());
+                        graph.register_code(hash, monthly_rent(code_bytes));
+                        if has_instance {
+                            let _ = graph.register_instance(
+                                &contract_id,
+                                hash,
+                                monthly_rent(instance_bytes),
+                            );
+                        }
+                    }
+                }
                 rows.push(ContractRow {
                     contract: label,
                     contract_id,
@@ -458,10 +592,26 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
     if let Some(minimum) = args.min_score {
         rows.retain(|row| row.health_score.is_none_or(|score| score < minimum));
     }
+    let wasm_graph_summary = wasm_graph.map(|graph| {
+        let orphaned_hashes = graph.find_orphaned_wasm_hashes();
+        let mut orphaned_contracts: Vec<String> = orphaned_hashes
+            .iter()
+            .filter_map(|hash| hash_to_contract.get(hash).cloned())
+            .collect();
+        orphaned_contracts.sort();
+        WasmGraphSummary {
+            code_entries: graph.code_count(),
+            instance_entries: graph.instance_count(),
+            orphaned_wasm_count: orphaned_hashes.len(),
+            orphaned_contracts,
+            total_rent_liability_stroops: graph.total_rent_liability_stroops(),
+        }
+    });
     let report = HealthReport {
         contracts: rows,
         fleet_score: fleet,
         baseline: summary,
+        wasm_graph: wasm_graph_summary,
     };
     let rendered = match args.format.as_str() {
         "json" => serde_json::to_string_pretty(&report)

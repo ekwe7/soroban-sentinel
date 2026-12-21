@@ -333,3 +333,14 @@ fn maintenance_window_rejects_malformed_ranges() {
         .assert()
         .code(10);
 }
+
+#[test]
+fn watch_rejects_incomplete_email_alert_config() {
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .arg("watch")
+        .arg(Contract([1; 32]).to_string())
+        .args(["--alert-email-to", "ops@example.com"])
+        .assert()
+        .code(10);
+}

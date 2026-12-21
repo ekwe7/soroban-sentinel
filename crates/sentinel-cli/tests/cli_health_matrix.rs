@@ -412,3 +412,17 @@ async fn output_writes_report_to_disk() {
     );
     assert_eq!(code, 10);
 }
+
+#[tokio::test]
+async fn health_matrix_check_wasm_graph_emits_summary_in_json() {
+    let (server, _fleet_manifest) = fleet().await;
+    let manifest = healthy_manifest(&server, "Healthy");
+    let (code, stdout) = run_health(
+        manifest.path(),
+        strings(&["--format", "json", "--check-wasm-graph"]),
+    );
+    assert_eq!(code, 0);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(report["wasm_graph"].is_object(), "{stdout}");
+    assert_eq!(report["wasm_graph"]["orphaned_wasm_count"], 0);
+}

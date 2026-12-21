@@ -73,6 +73,31 @@ fn render_text(report: &StorageAuditReport) -> String {
     out
 }
 
+fn parse_key_ranges(raw_ranges: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut parsed = Vec::with_capacity(raw_ranges.len());
+    for raw in raw_ranges {
+        let (start, end) = raw
+            .split_once("..")
+            .ok_or_else(|| format!("invalid --key-range '{}': expected START..END", raw))?;
+        let start = start.trim();
+        let end = end.trim();
+        if start.is_empty() || end.is_empty() {
+            return Err(format!(
+                "invalid --key-range '{}': both START and END bounds must be non-empty",
+                raw
+            ));
+        }
+        if start > end {
+            return Err(format!(
+                "invalid --key-range '{}': start bound '{}' exceeds end bound '{}'",
+                raw, start, end
+            ));
+        }
+        parsed.push((start.to_owned(), end.to_owned()));
+    }
+    Ok(parsed)
+}
+
 pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
     if let Some(timeout) = args.rpc_timeout {
         if !(1..=120).contains(&timeout) {
@@ -86,6 +111,14 @@ pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
             return EXIT_INVALID_ARGS;
         }
     }
+
+    let parsed_key_ranges = match parse_key_ranges(&args.key_ranges) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return EXIT_INVALID_ARGS;
+        }
+    };
 
     let rpc_url = match resolve_rpc_url(&args.network, args.rpc_url.as_deref()) {
         Ok(v) => v,
@@ -220,6 +253,14 @@ pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
                 return EXIT_INVALID_ARGS;
             }
         }
+    }
+
+    if !parsed_key_ranges.is_empty() {
+        entries.retain(|e| {
+            parsed_key_ranges.iter().any(|(start, end)| {
+                e.identifier.as_str() >= start.as_str() && e.identifier.as_str() <= end.as_str()
+            })
+        });
     }
 
     let persistent_entries = entries

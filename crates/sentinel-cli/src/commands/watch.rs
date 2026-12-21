@@ -17,6 +17,7 @@ use crate::{
     },
     alerts::{
         datadog::{DatadogAdapter, DatadogSite},
+        email::{EmailAlertNotifier, SmtpConfig, SmtpTcpTransport},
         incident::{dedup_key, IncidentDispatcher, Provider},
     },
     args::WatchArgs,
@@ -342,6 +343,19 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         None
     };
 
+    let mut email_notifier = match SmtpConfig::from_watch_args(&args) {
+        Ok(Some(config)) => Some(EmailAlertNotifier::new(
+            config,
+            SmtpTcpTransport,
+            Duration::from_secs(300),
+        )),
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
     let providers = [
         args.pagerduty_routing_key
             .map(|routing_key| Provider::PagerDuty {
@@ -531,6 +545,37 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                         if let Some(teams) = teams.as_mut() {
                             if let Err(error) = teams.observe(&alert_report).await {
                                 eprintln!("Teams notification failed: {error}");
+                            }
+                        }
+                        if let Some(notifier) = email_notifier.as_mut() {
+                            if alert_report.overall_status != RiskLevel::Ok
+                                && !alert_report.entries.is_empty()
+                            {
+                                let email_dedup = format!(
+                                    "{}:{}:{}",
+                                    alert_report.network,
+                                    alert_report.contract_id,
+                                    alert_report.overall_status
+                                );
+                                let subject = format!(
+                                    "[soroban-sentinel] {} {} on {}",
+                                    alert_report.overall_status,
+                                    alert_report.contract_id,
+                                    alert_report.network
+                                );
+                                let body = format!(
+                                    "Contract {} on {} reported {} across {} entries (latest ledger {}).",
+                                    alert_report.contract_id,
+                                    alert_report.network,
+                                    alert_report.overall_status,
+                                    alert_report.entries.len(),
+                                    alert_report.latest_ledger
+                                );
+                                if let Err(error) =
+                                    notifier.notify(&email_dedup, subject, body).await
+                                {
+                                    eprintln!("Email notification failed: {error}");
+                                }
                             }
                         }
                         if args.state_file.is_some() {

@@ -10,6 +10,7 @@ pub mod diff;
 pub mod diff_networks;
 pub mod dry_run;
 pub mod estimate_gas;
+pub mod explain;
 pub mod forecast;
 pub mod generate_docker;
 pub mod inclusion_fee;
