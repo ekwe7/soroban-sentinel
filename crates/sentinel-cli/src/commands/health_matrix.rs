@@ -5,6 +5,7 @@
 //! invalid manifest/baseline/output, and 11 for an RPC failure, which takes
 //! precedence over a regression.
 use std::collections::HashMap;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,9 @@ use crate::args::HealthMatrixArgs;
 use crate::config::load_manifest;
 use sentinel_core::adapters::SorobanRpcClient;
 use sentinel_core::domain::{Durability, RiskLevel, WasmDependencyGraph};
+use sentinel_core::domain::durability_migration::RentRates;
+use sentinel_core::domain::histogram::{ExpirationHistogram, HistogramBucket};
+use sentinel_core::domain::{RiskLevel, StorageEntry};
 use sentinel_core::usecases::{ScanContractUseCase, TTLReport};
 
 /// TTL contributes 60 points, maximum entry-size headroom 20, and persistent
@@ -111,6 +115,7 @@ struct HealthReport {
     baseline: Option<BaselineSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wasm_graph: Option<WasmGraphSummary>,
+    expiration_histogram: Option<Vec<HistogramBucket>>,
 }
 
 // BaselineSummary is output-only; accept and ignore it when a report that
@@ -254,6 +259,17 @@ fn summary_lines(report: &HealthReport) -> Vec<String> {
             wg.orphaned_wasm_count,
             wg.total_rent_liability_stroops
         ));
+    if let Some(buckets) = &report.expiration_histogram {
+        lines.push("Expiration histogram:".to_string());
+        for bucket in buckets {
+            let bar = "#".repeat(bucket.count.min(40));
+            lines.push(format!(
+                "  {:<10} {:>4} ({} bytes) {bar}",
+                format!("{:?}", bucket.bucket),
+                bucket.count,
+                bucket.total_bytes
+            ));
+        }
     }
     lines
 }
@@ -407,6 +423,9 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
     let mut rows: Vec<ContractRow> = Vec::new();
     let mut wasm_graph = args.check_wasm_graph.then(WasmDependencyGraph::new);
     let mut hash_to_contract: HashMap<[u8; 32], String> = HashMap::new();
+    let mut histogram_entries: Vec<StorageEntry> = Vec::new();
+    let mut histogram_latest_ledger: u32 = 0;
+    let mut histogram_velocity: f64 = 5.0;
     let mut exit = 0;
     for contract in fleet.contracts {
         let contract_id = contract.request.contract_id_strkey.clone();
@@ -546,6 +565,22 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
                                 monthly_rent(instance_bytes),
                             );
                         }
+                if args.histogram {
+                    histogram_latest_ledger = histogram_latest_ledger.max(report.latest_ledger);
+                    if report.ledger_velocity_seconds.is_finite()
+                        && report.ledger_velocity_seconds > 0.0
+                    {
+                        histogram_velocity = report.ledger_velocity_seconds;
+                    }
+                    for entry in &report.entries {
+                        histogram_entries.push(StorageEntry::new(
+                            entry.key_identifier.clone(),
+                            entry.entry_type,
+                            entry.durability,
+                            entry.byte_size,
+                            entry.live_until_ledger,
+                            report.latest_ledger,
+                        ));
                     }
                 }
                 rows.push(ContractRow {
@@ -607,11 +642,31 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
             total_rent_liability_stroops: graph.total_rent_liability_stroops(),
         }
     });
+    let expiration_histogram = if args.histogram {
+        let rates = RentRates {
+            fee_per_rent_kib_stroops: 0,
+            persistent_denominator: NonZeroU64::new(1).expect("non-zero"),
+            temporary_denominator: NonZeroU64::new(1).expect("non-zero"),
+            ledgers_per_year: NonZeroU32::new(6_307_200).expect("non-zero"),
+            code_rent_discount: NonZeroU32::new(1).expect("non-zero"),
+        };
+        ExpirationHistogram::aggregate(
+            &histogram_entries,
+            histogram_latest_ledger,
+            histogram_velocity,
+            &rates,
+        )
+        .ok()
+        .map(|h| h.buckets)
+    } else {
+        None
+    };
     let report = HealthReport {
         contracts: rows,
         fleet_score: fleet,
         baseline: summary,
         wasm_graph: wasm_graph_summary,
+        expiration_histogram,
     };
     let rendered = match args.format.as_str() {
         "json" => serde_json::to_string_pretty(&report)

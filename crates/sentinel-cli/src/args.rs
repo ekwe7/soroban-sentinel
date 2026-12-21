@@ -691,6 +691,14 @@ pub struct ScanOptions {
     #[arg(long = "alert-min-level", default_value = "warn", value_parser = ["warn", "critical"])]
     pub alert_min_level: String,
 
+    /// Client-side RPC rate limit in requests per second (must be > 0)
+    #[arg(long, value_name = "RPS")]
+    pub rate_limit_rps: Option<f64>,
+
+    /// Client-side RPC token-bucket burst size (must be >= 1)
+    #[arg(long, value_name = "BURST")]
+    pub rate_limit_burst: Option<u32>,
+
     /// Replay an offline .sentinel-snap ledger snapshot instead of querying RPC
     #[arg(long = "snapshot", value_name = "PATH")]
     pub snapshot: Option<String>,
@@ -925,6 +933,10 @@ pub struct CheckArgs {
     /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
     #[arg(long = "no-color")]
     pub no_color: bool,
+
+    /// Aggregate scanned fleet entries into an expiration distribution histogram
+    #[arg(long)]
+    pub histogram: bool,
 }
 
 /// Shared selection for read-only contract entry inspection.
@@ -944,6 +956,10 @@ pub struct StorageScanOptions {
     pub warning_threshold: u32,
     #[arg(long)]
     pub critical_threshold: Option<u32>,
+    #[arg(long, value_name = "RPS")]
+    pub rate_limit_rps: Option<f64>,
+    #[arg(long, value_name = "BURST")]
+    pub rate_limit_burst: Option<u32>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -980,6 +996,14 @@ pub struct AuditKeysArgs {
     /// Persistent storage key symbols to inspect
     #[arg(long = "key", value_name = "SYMBOL")]
     pub key: Vec<String>,
+
+    /// Include only entries matching a key pattern
+    #[arg(long = "include-pattern", value_name = "PATTERN")]
+    pub include_pattern: Vec<String>,
+
+    /// Exclude entries matching a key pattern (takes precedence over --include-pattern)
+    #[arg(long = "exclude-pattern", value_name = "PATTERN")]
+    pub exclude_pattern: Vec<String>,
 
     /// Persistent storage key encoded as base64 ScVal XDR
     #[arg(long = "key-xdr", value_name = "BASE64_XDR")]
@@ -1424,6 +1448,10 @@ pub struct ExplainArgs {
     /// Output format: text or json
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+
+    /// Aggregate scanned fleet entries into an expiration distribution histogram.
+    #[arg(long)]
+    pub histogram: bool,
 }
 
 #[derive(Args, Debug)]
