@@ -45,6 +45,7 @@ pub struct ConsensusRoundSample {
 impl ConsensusRoundSample {
     /// Create a new consensus round sample.
     pub fn new(sequence: u32, close_time: i64) -> Self {
+        Self { sequence, close_time }
         Self {
             sequence,
             close_time,
@@ -168,6 +169,13 @@ impl ConsensusVelocityEstimator {
 mod tests {
     use super::*;
 
+    fn steady_sequence(interval_seconds: i64, count: usize, start_sequence: u32) -> Vec<ConsensusRoundSample> {
+        (0..count)
+            .map(|i| {
+                ConsensusRoundSample::new(
+                    start_sequence + i as u32,
+                    (i as i64) * interval_seconds,
+                )
     fn steady_sequence(
         interval_seconds: i64,
         count: usize,
@@ -225,6 +233,7 @@ mod tests {
             samples.push(ConsensusRoundSample::new(1000 + i, close_time));
         }
         let estimate = ConsensusVelocityEstimator::new().estimate(&samples);
+        assert!(estimate > 4.0 && estimate < 6.0, "estimate {estimate} out of range");
         assert!(
             estimate > 4.0 && estimate < 6.0,
             "estimate {estimate} out of range"
@@ -291,6 +300,7 @@ mod tests {
     fn test_all_outliers_uses_fallback() {
         let samples = vec![
             ConsensusRoundSample::new(1, 0),
+            ConsensusRoundSample::new(2, 1),  // 1s interval -> below 2.0s floor
             ConsensusRoundSample::new(2, 1), // 1s interval -> below 2.0s floor
             ConsensusRoundSample::new(3, 21), // 20s interval -> above 15.0s ceiling
         ];
@@ -355,6 +365,9 @@ mod tests {
 
     #[test]
     fn test_invalid_alpha_is_rejected() {
+        let err = ConsensusVelocityEstimator::new().with_alpha(0.0).unwrap_err();
+        assert!(matches!(err, EstimationError::InvalidAlpha { .. }));
+        let err = ConsensusVelocityEstimator::new().with_alpha(1.5).unwrap_err();
         let err = ConsensusVelocityEstimator::new()
             .with_alpha(0.0)
             .unwrap_err();
@@ -367,6 +380,7 @@ mod tests {
 
     #[test]
     fn test_invalid_bounds_are_rejected() {
+        let err = ConsensusVelocityEstimator::new().with_bounds(10.0, 1.0).unwrap_err();
         let err = ConsensusVelocityEstimator::new()
             .with_bounds(10.0, 1.0)
             .unwrap_err();
