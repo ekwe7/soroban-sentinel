@@ -778,6 +778,10 @@ pub struct PrunePlanArgs {
     /// Critical threshold in ledgers used to classify remaining TTL
     #[arg(long, value_name = "LEDGERS")]
     pub critical_threshold: Option<u32>,
+
+    /// Operator recovery window in ledgers used for grace-period safety classification
+    #[arg(long = "grace-ledgers", value_name = "N")]
+    pub grace_ledgers: Option<u32>,
 }
 
 /// Command-line arguments for the cost-matrix command.

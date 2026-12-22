@@ -3,7 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sentinel_core::adapters::{parse_contract_id, safe_xdr_limits, SorobanRpcClient};
 use sentinel_core::domain::{
-    evaluate_risk_for_durability, project_exhaustion, Durability, RiskLevel, ThresholdConfig,
+    calculate_grace_window, evaluate_risk_for_durability, project_exhaustion, Durability,
+    GracePeriodStatus, NetworkConfig, RiskLevel, ThresholdConfig,
 };
 use sentinel_core::usecases::{ScanContractUseCase, ScanRequest, TTLReport};
 use sentinel_core::{
@@ -11,6 +12,7 @@ use sentinel_core::{
     derive_temporary_key_from_scval, parse_key_expr, LedgerReader, RawLedgerEntry, SentinelError,
 };
 use serde::Serialize;
+use std::num::{NonZeroU32, NonZeroU64};
 use stellar_xdr::curr::{
     Hash, LedgerEntry, LedgerEntryData, Limits, ReadXdr, ScAddress, ScSymbol, ScVal, WriteXdr,
 };
@@ -33,6 +35,19 @@ struct PlannedEntry {
     status: String,
     safety: String,
     referenced_by: Vec<String>,
+    grace_period: GracePeriodStatus,
+    grace_period_status: String,
+    grace_status: String,
+    grace_period_remaining_ledgers: Option<u32>,
+    remaining_safe_ledgers: Option<u32>,
+    safe_ledgers_remaining: Option<u32>,
+    safe_ledgers: Option<u32>,
+    grace_safe_ledgers: Option<u32>,
+    grace_ledgers_remaining: Option<u32>,
+    operator_ledgers_remaining: Option<u32>,
+    operator_deadline_ledger: Option<u64>,
+    operator_seconds_remaining: Option<u64>,
+    operator_deadline_missed: bool,
 }
 
 #[derive(Serialize)]
@@ -333,16 +348,42 @@ fn references_for(
 struct PlannedInput {
     identifier: String,
     durability: Durability,
+    byte_size: usize,
     live_until_ledger: u32,
     remaining_ledgers: i64,
     status: RiskLevel,
     referenced_by: Vec<String>,
 }
 
+fn grace_status_name(status: &GracePeriodStatus) -> &'static str {
+    match status {
+        GracePeriodStatus::Active { .. } => "active",
+        GracePeriodStatus::InGracePeriod { .. } => "in_grace_period",
+        GracePeriodStatus::PermanentlyEvicted => "permanently_evicted",
+        GracePeriodStatus::Unknown => "unknown",
+    }
+}
+
+fn grace_remaining(status: &GracePeriodStatus) -> Option<u32> {
+    match status {
+        GracePeriodStatus::Active {
+            ledgers_until_expiry,
+            ..
+        } => Some(*ledgers_until_expiry),
+        GracePeriodStatus::InGracePeriod {
+            operator_ledgers_remaining,
+            ..
+        } => *operator_ledgers_remaining,
+        _ => None,
+    }
+}
+
 fn make_planned_entry(
     input: PlannedInput,
     report: &TTLReport,
     anchor_timestamp: i64,
+    current_ledger: u32,
+    network_config: &NetworkConfig,
 ) -> PlannedEntry {
     let timestamp = project_exhaustion(
         &report.burn_rate,
@@ -364,6 +405,46 @@ fn make_planned_entry(
     } else {
         "ok"
     };
+    let storage_entry = sentinel_core::domain::StorageEntry::new(
+        input.identifier.clone(),
+        match input.durability {
+            Durability::Instance => sentinel_core::domain::EntryType::ContractInstance,
+            Durability::Code => sentinel_core::domain::EntryType::ContractCode,
+            _ => sentinel_core::domain::EntryType::PersistentData,
+        },
+        input.durability,
+        input.byte_size,
+        input.live_until_ledger,
+        0,
+    );
+    let grace_period = calculate_grace_window(&storage_entry, current_ledger, network_config);
+    let grace_period_status = grace_status_name(&grace_period).to_string();
+    let grace_period_remaining_ledgers = grace_remaining(&grace_period);
+    let remaining_safe_ledgers = grace_period_remaining_ledgers;
+    let safe_ledgers_remaining = grace_period_remaining_ledgers;
+    let safe_ledgers = grace_period_remaining_ledgers;
+    let grace_safe_ledgers = grace_period_remaining_ledgers;
+    let grace_ledgers_remaining = grace_period_remaining_ledgers;
+    let (
+        operator_ledgers_remaining,
+        operator_deadline_ledger,
+        operator_seconds_remaining,
+        operator_deadline_missed,
+    ) = match &grace_period {
+        GracePeriodStatus::InGracePeriod {
+            operator_ledgers_remaining,
+            operator_deadline_ledger,
+            operator_seconds_remaining,
+            operator_deadline_missed,
+            ..
+        } => (
+            *operator_ledgers_remaining,
+            *operator_deadline_ledger,
+            *operator_seconds_remaining,
+            *operator_deadline_missed,
+        ),
+        _ => (None, None, None, false),
+    };
     PlannedEntry {
         identifier: input.identifier,
         durability: input.durability.to_string().to_lowercase(),
@@ -375,9 +456,23 @@ fn make_planned_entry(
         status: input.status.to_string().to_lowercase(),
         safety: safety.to_string(),
         referenced_by: input.referenced_by,
+        grace_period,
+        grace_period_status: grace_period_status.clone(),
+        grace_status: grace_period_status,
+        grace_period_remaining_ledgers,
+        remaining_safe_ledgers,
+        safe_ledgers_remaining,
+        safe_ledgers,
+        grace_safe_ledgers,
+        grace_ledgers_remaining,
+        operator_ledgers_remaining,
+        operator_deadline_ledger,
+        operator_seconds_remaining,
+        operator_deadline_missed,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn planned_entries(
     report: &TTLReport,
     marked: &BTreeSet<String>,
@@ -385,6 +480,8 @@ fn planned_entries(
     raw: &HashMap<String, RawLedgerEntry>,
     anchor_timestamp: i64,
     thresholds: &ThresholdConfig,
+    current_ledger: u32,
+    network_config: &NetworkConfig,
 ) -> Vec<PlannedEntry> {
     let active = active_value_bytes(report, marked, derived, raw);
     let mut entries = Vec::new();
@@ -397,6 +494,7 @@ fn planned_entries(
             PlannedInput {
                 identifier: entry.key_identifier.clone(),
                 durability: entry.durability,
+                byte_size: entry.byte_size,
                 live_until_ledger: entry.live_until_ledger,
                 remaining_ledgers: entry.remaining_ledgers,
                 status: entry.status,
@@ -404,6 +502,8 @@ fn planned_entries(
             },
             report,
             anchor_timestamp,
+            current_ledger,
+            network_config,
         ));
     }
     for identifier in marked {
@@ -429,6 +529,7 @@ fn planned_entries(
             PlannedInput {
                 identifier: identifier.clone(),
                 durability: Durability::Temporary,
+                byte_size: raw_entry.entry_xdr_base64.len(),
                 live_until_ledger: live_until,
                 remaining_ledgers: remaining,
                 status,
@@ -436,6 +537,8 @@ fn planned_entries(
             },
             report,
             anchor_timestamp,
+            current_ledger,
+            network_config,
         ));
     }
     entries.sort_by(|left, right| {
@@ -493,14 +596,28 @@ fn render_text(report: &PrunePlanReport<'_>) -> String {
     }
     output.push('\n');
     output.push_str(&format!(
-        "{:<34} {:<10} {:>16} {:>16} {:<12} {:<9}\n",
-        "Entry", "Durability", "Expires Ledger", "Remaining", "Est. Date", "Safety"
+        "{:<34} {:<10} {:>16} {:>16} {:<12} {:<9} {:<18} {:>12}\n",
+        "Entry",
+        "Durability",
+        "Expires Ledger",
+        "Remaining",
+        "Est. Date",
+        "Safety",
+        "Grace",
+        "Safe Ldgrs"
     ));
-    output.push_str(&"-".repeat(104));
+    output.push_str(&"-".repeat(132));
     output.push('\n');
     for entry in &report.entries {
+        let grace_display = match &entry.grace_period {
+            GracePeriodStatus::Active { .. } => "Active",
+            GracePeriodStatus::InGracePeriod { .. } => "InGracePeriod",
+            GracePeriodStatus::PermanentlyEvicted => "PermanentlyEvicted",
+            GracePeriodStatus::Unknown => "Unknown",
+        };
+        let safe_ledgers = entry.grace_period_remaining_ledgers.unwrap_or(0);
         output.push_str(&format!(
-            "{:<34} {:<10} {:>16} {:>16} {:<12} {:<9}\n",
+            "{:<34} {:<10} {:>16} {:>16} {:<12} {:<9} {:<18} {:>12}\n",
             truncate(&entry.identifier, 34),
             entry.durability,
             entry.expiration_ledger,
@@ -509,7 +626,23 @@ fn render_text(report: &PrunePlanReport<'_>) -> String {
                 .estimated_expiration_date
                 .as_deref()
                 .unwrap_or("expired"),
-            entry.safety
+            entry.safety,
+            grace_display,
+            safe_ledgers
+        ));
+    }
+    output.push_str("\nGrace Periods:\n");
+    for entry in &report.entries {
+        let grace_display = match &entry.grace_period {
+            GracePeriodStatus::Active { .. } => "Active",
+            GracePeriodStatus::InGracePeriod { .. } => "InGracePeriod",
+            GracePeriodStatus::PermanentlyEvicted => "PermanentlyEvicted",
+            GracePeriodStatus::Unknown => "Unknown",
+        };
+        let safe_ledgers = entry.grace_period_remaining_ledgers.unwrap_or(0);
+        output.push_str(&format!(
+            "  {}: {} ({} safe ledgers)\n",
+            entry.identifier, grace_display, safe_ledgers
         ));
     }
     output.push_str("\nExpiration Calendar (sequential drop-off milestones)\n");
@@ -559,6 +692,12 @@ pub async fn run_prune_plan(args: PrunePlanArgs) -> i32 {
             return EXIT_INVALID_ARGS;
         }
     };
+    if let Some(grace_ledgers) = args.grace_ledgers {
+        if grace_ledgers == 0 {
+            eprintln!("Error: --grace-ledgers must be a positive, non-zero value");
+            return EXIT_INVALID_ARGS;
+        }
+    }
 
     let symbols = dedup(
         args.key
@@ -634,6 +773,20 @@ pub async fn run_prune_plan(args: PrunePlanArgs) -> i32 {
         Some(timestamp) => (timestamp, "ledger_close"),
         None => (now_unix_seconds(), "wall_clock"),
     };
+    let ledger_close_seconds = if report.ledger_velocity_seconds > 0.0 {
+        report.ledger_velocity_seconds.round() as u32
+    } else {
+        5
+    };
+    let network_config = NetworkConfig {
+        min_persistent_ttl: NonZeroU32::new(100).unwrap(),
+        max_entry_ttl: NonZeroU32::new(1000).unwrap(),
+        ledger_close_seconds: NonZeroU32::new(ledger_close_seconds.max(1)).unwrap(),
+        write_fee_per_kib_stroops: 1024,
+        write_fee_per_entry_stroops: 10,
+        persistent_rent_rate_denominator: NonZeroU64::new(10).unwrap(),
+        operator_recovery_window_ledgers: args.grace_ledgers.and_then(NonZeroU32::new),
+    };
     let entries = planned_entries(
         &report,
         &marked,
@@ -641,6 +794,8 @@ pub async fn run_prune_plan(args: PrunePlanArgs) -> i32 {
         &raw,
         anchor_timestamp,
         &thresholds,
+        report.latest_ledger,
+        &network_config,
     );
     let calendar = build_calendar(&entries);
     let warnings: Vec<String> = entries
