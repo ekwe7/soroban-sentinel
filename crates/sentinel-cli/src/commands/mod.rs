@@ -26,6 +26,7 @@ pub mod service;
 pub mod trace_route;
 #[cfg(feature = "tui")]
 pub mod tui;
+pub mod tx_audit;
 
 pub use audit_keys::run_audit_keys;
 pub use benchmark_rpc::run_benchmark_rpc;
@@ -66,6 +67,7 @@ pub use export_openapi::run_export_openapi;
 pub use health_matrix::run_health_matrix;
 pub mod top_consumers;
 pub use top_consumers::run_top_consumers;
+pub use tx_audit::run_tx_audit;
 pub mod trend;
 pub mod velocity;
 pub use trend::run_trend;

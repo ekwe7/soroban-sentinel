@@ -29,6 +29,8 @@ pub struct Cli {
 pub enum Commands {
     /// Inspect recent contract lifecycle events
     Events(EventsArgs),
+    /// Audit historical TTL extensions and archived-state restorations
+    TxAudit(TxAuditArgs),
     /// Scan a contract and inspect storage entry TTL status and expiry risk
     Scan(Box<ScanArgs>),
     /// Model the expiration timeline of storage entries that will not be renewed
@@ -1494,6 +1496,30 @@ pub struct EventsArgs {
     #[arg(long,default_value="all",value_parser=["all","ttl-extension","archived","restored"])]
     pub kind: String,
     #[arg(long,default_value="text",value_parser=["text","json","ndjson"])]
+    pub format: String,
+    #[arg(long, env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    #[arg(long, default_value = "testnet")]
+    pub network: String,
+}
+
+#[derive(Args, Debug)]
+pub struct TxAuditArgs {
+    /// First ledger to include
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub start_ledger: u32,
+    /// Only include transactions whose footprint contains this contract
+    #[arg(long)]
+    pub contract_id: Option<String>,
+    /// Maximum transactions to fetch in this single bounded RPC page (1-200)
+    #[arg(
+        long,
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u32).range(1..=200)
+    )]
+    pub limit: u32,
+    /// Output format
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
     #[arg(long, env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,

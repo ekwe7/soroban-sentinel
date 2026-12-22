@@ -453,6 +453,34 @@ impl SorobanRpcClient {
         &self.retry_policy
     }
 
+    /// Fetch one bounded page of historical transactions beginning at a ledger.
+    pub async fn get_transactions(
+        &self,
+        start_ledger: u32,
+        limit: u32,
+    ) -> SentinelResult<GetTransactionsResult> {
+        if start_ledger == 0 {
+            return Err(SentinelError::InvalidArgument(
+                "start_ledger must be greater than 0".to_owned(),
+            ));
+        }
+        if !(1..=MAX_TRANSACTIONS_PER_REQUEST).contains(&limit) {
+            return Err(SentinelError::InvalidArgument(format!(
+                "transaction limit must be between 1 and {MAX_TRANSACTIONS_PER_REQUEST}"
+            )));
+        }
+
+        self.send_rpc_request(
+            "getTransactions",
+            GetTransactionsParams {
+                start_ledger,
+                pagination: PaginationLimit { limit },
+                xdr_format: "base64",
+            },
+        )
+        .await
+    }
+
     /// Fetch ledger entries, isolating keys the RPC node rejects with
     /// JSON-RPC `-32602` (invalid params) via bounded binary-split probing.
     ///
@@ -1125,6 +1153,41 @@ struct GetLedgersParams {
 #[derive(Debug, Serialize)]
 struct PaginationLimit {
     limit: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GetTransactionsParams {
+    start_ledger: u32,
+    pagination: PaginationLimit,
+    xdr_format: &'static str,
+}
+
+/// Maximum number of transactions requested in a single RPC page.
+pub const MAX_TRANSACTIONS_PER_REQUEST: u32 = 200;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTransactionsResult {
+    #[serde(default)]
+    pub transactions: Vec<RpcTransactionRecord>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// XDR-bearing transaction fields returned by Soroban RPC `getTransactions`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcTransactionRecord {
+    pub status: String,
+    pub tx_hash: String,
+    pub ledger: u32,
+    #[serde(default)]
+    pub fee_bump: bool,
+    pub envelope_xdr: String,
+    pub result_xdr: String,
+    #[serde(default)]
+    pub result_meta_xdr: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

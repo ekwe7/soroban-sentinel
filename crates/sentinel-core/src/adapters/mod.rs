@@ -26,10 +26,11 @@ pub use snapshot::{
     SNAPSHOT_FORMAT_VERSION,
 };
 pub use soroban_rpc::{
-    default_user_agent, validate_rpc_url, LedgerBatchOutcome, RetryPolicy, RpcClientConfig,
-    RpcRequestTelemetry, RpcTelemetryHook, RpcVersionInfo, SorobanRpcClient,
-    DEFAULT_BASE_RETRY_DELAY_MS, DEFAULT_MAX_RETRIES, INVALID_PARAMS_ERROR_CODE,
+    default_user_agent, validate_rpc_url, GetTransactionsResult, LedgerBatchOutcome, RetryPolicy,
+    RpcClientConfig, RpcRequestTelemetry, RpcTelemetryHook, RpcTransactionRecord, RpcVersionInfo,
+    SorobanRpcClient, DEFAULT_BASE_RETRY_DELAY_MS, DEFAULT_MAX_RETRIES, INVALID_PARAMS_ERROR_CODE,
     MAX_BATCH_REQUESTS, MAX_BISECTION_PROBES, MAX_KEYS_PER_REQUEST, MAX_RPC_RESPONSE_BYTES,
+    MAX_TRANSACTIONS_PER_REQUEST,
 };
 pub use stellar_account::fetch_account_signer_config;
 pub use wasm_sections::{analyze_wasm, MAX_WASM_ANALYSIS_BYTES};

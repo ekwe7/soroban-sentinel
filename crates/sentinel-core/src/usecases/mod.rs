@@ -5,6 +5,7 @@ pub mod forecast;
 pub mod network;
 pub mod scan;
 pub(crate) mod scenario;
+pub mod tx_audit;
 
 pub use deps::{
     extract_contract_refs, validate_deps_depth, DependencyEdge, DependencyGraph, DependencyNode,
@@ -17,6 +18,9 @@ pub use scan::{
     TTLReport,
 };
 pub use scenario::ProtocolScenarioUseCase;
+pub use tx_audit::{
+    audit_transactions, AuditedTransaction, TxAuditOperation, TxAuditReport, TxAuditStatus,
+};
 
 #[cfg(feature = "fuzzing")]
 pub use scan::fuzz_compute_byte_size;

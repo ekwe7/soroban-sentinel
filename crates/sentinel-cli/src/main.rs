@@ -98,6 +98,7 @@ async fn main() {
         Commands::TraceRoute(args) => commands::trace_route::run_trace_route(args).await,
         Commands::BenchmarkRpc(args) => commands::run_benchmark_rpc(args).await,
         Commands::Events(args) => commands::events::run_events(args).await,
+        Commands::TxAudit(args) => commands::tx_audit::run_tx_audit(args).await,
         Commands::Watch(args) => {
             let mut args = *args;
             args.quiet |= quiet;
