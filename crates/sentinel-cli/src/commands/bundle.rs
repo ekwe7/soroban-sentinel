@@ -9,6 +9,8 @@ use sentinel_core::adapters::{
     parse_contract_id, validate_rpc_url, SorobanRpcClient, MAX_RPC_RESPONSE_BYTES,
 };
 use sentinel_core::domain::{
+    pack_extension_batches, plan_bundle_footprints, BundleFootprint, Durability, EntryType,
+    StorageEntry, MAX_BUNDLE_FOOTPRINT_ENTRIES,
     plan_bundle_footprints, urgency_rank, BundleFootprint, ThresholdConfig,
     MAX_BUNDLE_FOOTPRINT_ENTRIES,
 };
@@ -62,9 +64,11 @@ pub(crate) struct BundleOutput {
     pub(crate) included_entries: Vec<String>,
     pub(crate) deferred_entries: Vec<String>,
     pub(crate) transactions: Vec<BundleTransactionOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) batches: Option<Vec<BundleTransactionOutput>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct BundleTransactionOutput {
     pub(crate) entry_count: usize,
     pub(crate) extend_to_ledger: u32,
@@ -165,6 +169,9 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
             "--base-fee must be greater than 0".to_string(),
         ));
     }
+    if args.max_envelope_bytes == 0 {
+        return Err(BundleCommandError::Invalid(
+            "--max-envelope-bytes must be greater than 0".to_string(),
     if args.budget_stroops == Some(0) {
         return Err(BundleCommandError::Invalid(
             "--budget-stroops must be greater than 0".to_string(),
@@ -202,6 +209,62 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
         }
     }
 
+    let bundles = if args.split {
+        // Deduplicate ledger keys first, mirroring plan_bundle_footprints.
+        use std::collections::HashSet;
+        let mut seen = HashSet::with_capacity(ledger_keys.len());
+        let unique_keys: Vec<LedgerKey> = ledger_keys
+            .iter()
+            .filter(|key| seen.insert((*key).clone()))
+            .cloned()
+            .collect();
+        // Convert to StorageEntry so pack_extension_batches can measure footprints.
+        let entries: Vec<StorageEntry> = unique_keys
+            .iter()
+            .map(|key| {
+                let key_xdr = key.to_xdr_base64(Limits::none()).unwrap_or_default();
+                StorageEntry::new(
+                    key_xdr,
+                    EntryType::PersistentData,
+                    Durability::Persistent,
+                    0,
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let packed = pack_extension_batches(&entries, args.max_envelope_bytes);
+        let mut out = Vec::with_capacity(packed.len());
+        for batch in packed {
+            let mut keys = Vec::with_capacity(batch.len());
+            for entry in batch {
+                let key = LedgerKey::from_xdr_base64(entry.key_identifier(), Limits::none())
+                    .map_err(|error| {
+                        BundleCommandError::Invalid(format!("invalid LedgerKey XDR: {error}"))
+                    })?;
+                keys.push(key);
+            }
+            keys.sort_unstable();
+            let read_only = VecM::<LedgerKey, { u32::MAX }>::try_from(keys.clone())
+                .map_err(|error| BundleCommandError::Invalid(error.to_string()))?;
+            out.push(BundleFootprint {
+                keys,
+                footprint: stellar_xdr::curr::LedgerFootprint {
+                    read_only,
+                    read_write: VecM::default(),
+                },
+            });
+        }
+        if out.is_empty() {
+            return Err(BundleCommandError::Invalid(
+                "at least one ledger key is required".to_string(),
+            ));
+        }
+        out
+    } else {
+        plan_bundle_footprints(&ledger_keys, MAX_BUNDLE_FOOTPRINT_ENTRIES)
+            .map_err(|error| BundleCommandError::Invalid(error.to_string()))?
+    };
     let rpc_client = SorobanRpcClient::new_with_timeout(rpc_url.clone(), Duration::from_secs(10));
     let latest = rpc_client
         .get_latest_ledger()
@@ -396,6 +459,11 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
         });
     }
 
+    let batches = if outputs.len() > 1 {
+        Some(outputs.clone())
+    } else {
+        None
+    };
     Ok(BundleOutput {
         network: args.network,
         source_account: args.source_account,
@@ -407,6 +475,7 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
         included_entries,
         deferred_entries,
         transactions: outputs,
+        batches,
     })
 }
 

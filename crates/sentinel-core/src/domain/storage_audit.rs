@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::KeyCollisionWarning;
+
 pub const MAX_SOROBAN_ENTRY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +46,19 @@ pub struct StorageAuditReport {
     pub estimated_annual_rent_savings_stroops: u64,
     pub entries: Vec<AuditEntry>,
     pub recommendations: Vec<String>,
+    /// Detected storage-key collisions/shadowing (empty when none).
+    #[serde(default)]
+    pub collisions: Vec<KeyCollisionWarning>,
+    #[serde(default, rename = "key_collisions")]
+    pub key_collisions: Vec<KeyCollisionWarning>,
+    #[serde(default, rename = "shadow_collisions")]
+    pub shadow_collisions: Vec<KeyCollisionWarning>,
+    #[serde(default, rename = "shadowed_keys")]
+    pub shadowed_keys: Vec<KeyCollisionWarning>,
+    #[serde(default, rename = "key_collision_warnings")]
+    pub key_collision_warnings: Vec<KeyCollisionWarning>,
+    #[serde(default, rename = "shadow_warnings")]
+    pub shadow_warnings: Vec<KeyCollisionWarning>,
 }
 
 pub fn analyze_storage_entry(
