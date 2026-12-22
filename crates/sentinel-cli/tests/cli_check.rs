@@ -90,6 +90,8 @@ async fn mock_fleet() -> MockServer {
                         .find(|entry| &entry["key"] == key)
                     {
                         json!({"result": {"latestLedger": 1000, "entries": [entry]}})
+                    } else if key == &derive_contract_instance_key(&[5; 32]).unwrap() {
+                        json!({"result": {"latestLedger": 1000, "entries": []}})
                     } else {
                         json!({"error": {"code": -32602, "message": "mock RPC failure"}})
                     }
@@ -264,4 +266,103 @@ async fn check_histogram_and_rate_limit_work_with_manifest() {
         .args(["--histogram", "--rate-limit-rps", "0"])
         .assert()
         .code(10);
+}
+
+fn mixed_manifest(server: &MockServer) -> ManifestFile {
+    ManifestFile::new(format!(
+        "[defaults]\nrpc_url = '{}'\n{}{}{}{}{}",
+        server.uri(),
+        contract([1; 32], "Token <script> & Pool"),
+        contract([3; 32], "Broken"),
+        contract([5; 32], "Archived"),
+        contract([4; 32], "Healthy"),
+        contract([2; 32], "Critical"),
+    ))
+}
+
+#[tokio::test]
+async fn fleet_html_is_one_offline_document_with_escaped_contracts_and_errors() {
+    let server = mock_fleet().await;
+    let manifest = mixed_manifest(&server);
+    let output = manifest
+        .command()
+        .args(["--format", "html"])
+        .assert()
+        .code(11);
+    let html = std::str::from_utf8(&output.get_output().stdout).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.trim_end().ends_with("</html>"));
+    assert_eq!(html.matches("<section>").count(), 5);
+    assert_eq!(html.matches("<html ").count(), 1);
+    assert!(html.contains("<style>"));
+    assert!(!html.contains("<script") && !html.contains("src=") && !html.contains("<link"));
+    assert!(html.contains("Token &lt;script&gt; &amp; Pool"));
+    assert!(html.contains("5 contracts, 1 OK, 1 WARN, 1 CRITICAL, 1 ARCHIVED, 1 FAILED"));
+    assert!(html.contains("RPC request failed (code -32602)"));
+    assert!(!html.contains("mock RPC failure"));
+    for n in 1..=5 {
+        assert!(html.contains(&stellar_strkey::Contract([n; 32]).to_string()));
+    }
+}
+
+#[tokio::test]
+async fn fleet_sonarqube_links_each_finding_to_a_rule_and_the_input_manifest() {
+    let server = mock_fleet().await;
+    let manifest = mixed_manifest(&server);
+    let output = manifest
+        .command()
+        .args(["--format", "sonarqube"])
+        .assert()
+        .code(11);
+    let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let schema = json!({
+        "type": "object", "required": ["rules", "issues"],
+        "properties": {
+            "rules": {"type": "array", "items": {
+                "type": "object",
+                "required": ["id", "engineId", "name", "description", "type", "severity"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "severity": {"enum": ["BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO"]}
+                }
+            }},
+            "issues": {"type": "array", "items": {
+                "type": "object", "required": ["ruleId", "primaryLocation"],
+                "properties": {
+                    "ruleId": {"type": "string"},
+                    "primaryLocation": {
+                        "type": "object", "required": ["message", "filePath"],
+                        "properties": {
+                            "message": {"type": "string", "minLength": 1},
+                            "filePath": {"type": "string", "minLength": 1}
+                        }
+                    }
+                }
+            }}
+        }
+    });
+    jsonschema::validator_for(&schema)
+        .unwrap()
+        .validate(&report)
+        .unwrap();
+    let rules = report["rules"].as_array().unwrap();
+    let issues = report["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 4);
+    for (issue, (id, n)) in
+        issues
+            .iter()
+            .zip([("warn", 1), ("rpc", 3), ("archived", 5), ("critical", 2)])
+    {
+        assert_eq!(issue["ruleId"], id);
+        let rule = rules.iter().find(|rule| rule["id"] == id).unwrap();
+        assert_eq!(rule["engineId"], "soroban-sentinel");
+        assert_eq!(rule["type"], "BUG");
+        assert!(rule["name"].is_string() && rule["description"].is_string());
+        assert_eq!(rule["impacts"][0]["softwareQuality"], "RELIABILITY");
+        let location = &issue["primaryLocation"];
+        assert_eq!(location["filePath"], manifest.0.to_str().unwrap());
+        let message = location["message"].as_str().unwrap();
+        assert!(message.contains(&stellar_strkey::Contract([n; 32]).to_string()));
+        assert!(!message.contains("mock RPC failure"));
+    }
 }

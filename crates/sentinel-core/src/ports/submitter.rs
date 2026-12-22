@@ -20,6 +20,10 @@ pub struct SubmissionPolicy {
     /// Deadline for the lookup phase, including in-flight requests.
     pub poll_timeout: Duration,
     pub poll_interval: Duration,
+    /// Additional sends allowed after TRY_AGAIN_LATER. None inherits the
+    /// client attempt budget. Some(0) disables resends. All sends and backoff
+    /// share the same send_timeout.
+    pub try_again_later_retries: Option<u32>,
 }
 
 impl Default for SubmissionPolicy {
@@ -28,6 +32,7 @@ impl Default for SubmissionPolicy {
             send_timeout: Duration::from_secs(30),
             poll_timeout: Duration::from_secs(60),
             poll_interval: Duration::from_secs(1),
+            try_again_later_retries: None,
         }
     }
 }

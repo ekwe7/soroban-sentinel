@@ -6,9 +6,9 @@ use serde_json::Value;
 use stellar_strkey::ed25519::PublicKey as AccountStrkey;
 use stellar_strkey::Contract;
 use stellar_xdr::curr::{
-    AccountEntry, AccountEntryExt, AccountId, LedgerEntry, LedgerEntryData, LedgerEntryExt, Limits,
-    PublicKey, ReadXdr, ScVal, SequenceNumber, String32, Thresholds, TransactionEnvelope,
-    TransactionExt, Uint256, WriteXdr,
+    AccountEntry, AccountEntryExt, AccountId, LedgerEntry, LedgerEntryData, LedgerEntryExt,
+    LedgerKey, Limits, PublicKey, ReadXdr, ScVal, SequenceNumber, String32, Thresholds,
+    TransactionEnvelope, TransactionExt, Uint256, WriteXdr,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -40,6 +40,13 @@ fn make_account_entry(public_key: [u8; 32], sequence: i64) -> String {
 }
 
 async fn mock_rpc(source_public_key: [u8; 32]) -> (MockServer, Arc<Mutex<Vec<usize>>>) {
+    mock_rpc_with_ttls(source_public_key, Vec::new()).await
+}
+
+async fn mock_rpc_with_ttls(
+    source_public_key: [u8; 32],
+    live_until_ledgers: Vec<u32>,
+) -> (MockServer, Arc<Mutex<Vec<usize>>>) {
     let server = MockServer::start().await;
     let seen_footprint_sizes = Arc::new(Mutex::new(Vec::new()));
     let seen_for_response = Arc::clone(&seen_footprint_sizes);
@@ -59,16 +66,20 @@ async fn mock_rpc(source_public_key: [u8; 32]) -> (MockServer, Arc<Mutex<Vec<usi
                     }
                 })),
                 "getLedgerEntries" => {
-                    let key = body["params"]["keys"][0].clone();
+                    let keys = body["params"]["keys"].as_array().unwrap();
+                    let entries: Vec<Value> = keys.iter().enumerate().map(|(index, key)| {
+                        serde_json::json!({
+                            "key": key,
+                            "xdr": account_xdr,
+                            "lastModifiedLedgerSeq": 1_000,
+                            "liveUntilLedgerSeq": live_until_ledgers.get(index).copied().unwrap_or(0)
+                        })
+                    }).collect();
                     ResponseTemplate::new(200).set_body_json(serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": 1,
                         "result": {
-                            "entries": [{
-                                "key": key,
-                                "xdr": account_xdr,
-                                "lastModifiedLedgerSeq": 1_000
-                            }]
+                            "entries": entries
                         }
                     }))
                 }
@@ -241,4 +252,76 @@ async fn bundle_reads_json_manifest_and_merges_command_line_keys() {
     let json: Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(json["transactions"][0]["entry_count"], 4);
     assert_eq!(*footprint_sizes.lock().unwrap(), vec![4]);
+}
+
+#[tokio::test]
+async fn bundle_budget_reports_included_and_deferred_entries() {
+    let source_public_key = [7; 32];
+    let (server, _) = mock_rpc_with_ttls(source_public_key, vec![81_000, 10]).await;
+    let contract = Contract([44; 32]).to_string();
+    let mut command = Command::cargo_bin("sentinel").unwrap();
+    command.args([
+        "bundle",
+        "--contract",
+        &contract,
+        "--key",
+        "ADMIN",
+        "--source-account",
+        &source_account_strkey(),
+        "--extend-by",
+        "100",
+        "--budget-stroops",
+        "300",
+        "--urgency-aware",
+        "--rpc-url",
+        &server.uri(),
+    ]);
+
+    let output = command.assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(json["total_fee_stroops"], 300);
+    assert_eq!(json["transactions"].as_array().unwrap().len(), 1);
+    assert_eq!(json["included_entries"].as_array().unwrap().len(), 1);
+    assert_eq!(json["deferred_entries"].as_array().unwrap().len(), 1);
+    let included_key = LedgerKey::from_xdr_base64(
+        json["included_entries"][0].as_str().unwrap(),
+        Limits::none(),
+    )
+    .unwrap();
+    assert!(matches!(included_key, LedgerKey::ContractData(_)));
+}
+
+#[test]
+fn bundle_rejects_zero_budget_with_invalid_args_exit_code() {
+    let contract = Contract([45; 32]).to_string();
+    let mut command = Command::cargo_bin("sentinel").unwrap();
+    command.args([
+        "bundle",
+        "--contract",
+        &contract,
+        "--source-account",
+        &source_account_strkey(),
+        "--extend-by",
+        "100",
+        "--budget-stroops",
+        "0",
+    ]);
+    command.assert().code(10);
+}
+
+#[test]
+fn bump_rejects_zero_budget_with_invalid_args_exit_code() {
+    let contract = Contract([46; 32]).to_string();
+    let mut command = Command::cargo_bin("sentinel").unwrap();
+    command.args([
+        "bump",
+        &contract,
+        "--source-account",
+        &source_account_strkey(),
+        "--extend-to",
+        "100",
+        "--budget-stroops",
+        "0",
+    ]);
+    command.assert().code(10);
 }

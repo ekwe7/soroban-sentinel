@@ -11,6 +11,8 @@ use sentinel_core::adapters::{
 use sentinel_core::domain::{
     pack_extension_batches, plan_bundle_footprints, BundleFootprint, Durability, EntryType,
     StorageEntry, MAX_BUNDLE_FOOTPRINT_ENTRIES,
+    plan_bundle_footprints, urgency_rank, BundleFootprint, ThresholdConfig,
+    MAX_BUNDLE_FOOTPRINT_ENTRIES,
 };
 use sentinel_core::ports::LedgerReader;
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,8 @@ pub(crate) struct BundleOutput {
     pub(crate) max_entries_per_transaction: usize,
     pub(crate) signed: bool,
     pub(crate) total_fee_stroops: u64,
+    pub(crate) included_entries: Vec<String>,
+    pub(crate) deferred_entries: Vec<String>,
     pub(crate) transactions: Vec<BundleTransactionOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) batches: Option<Vec<BundleTransactionOutput>>,
@@ -168,6 +172,9 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
     if args.max_envelope_bytes == 0 {
         return Err(BundleCommandError::Invalid(
             "--max-envelope-bytes must be greater than 0".to_string(),
+    if args.budget_stroops == Some(0) {
+        return Err(BundleCommandError::Invalid(
+            "--budget-stroops must be greater than 0".to_string(),
         ));
     }
     let rpc_url = resolve_rpc_url(&args.network, args.rpc_url.as_deref())
@@ -267,6 +274,47 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
         BundleCommandError::Invalid("--extend-by exceeds the maximum ledger sequence".to_string())
     })?;
 
+    let mut urgency = std::collections::HashMap::new();
+    if args.urgency_aware && args.budget_stroops.is_some() {
+        let encoded = ledger_keys
+            .iter()
+            .map(|key| {
+                key.to_xdr_base64(Limits::none())
+                    .map_err(|error| BundleCommandError::Invalid(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let entries = rpc_client
+            .get_ledger_entries(&encoded)
+            .await
+            .map_err(BundleCommandError::from)?;
+        for entry in entries {
+            let remaining = entry.live_until_ledger_seq as i64 - latest.sequence as i64;
+            let rank = urgency_rank(remaining, &ThresholdConfig::default());
+            urgency.insert(entry.key_xdr_base64, rank);
+        }
+        ledger_keys.sort_by_key(|key| {
+            let encoded = key.to_xdr_base64(Limits::none()).unwrap_or_default();
+            (urgency.get(&encoded).copied().unwrap_or(4), encoded)
+        });
+    }
+    let split_limit = if args.urgency_aware && args.budget_stroops.is_some() {
+        1
+    } else {
+        MAX_BUNDLE_FOOTPRINT_ENTRIES
+    };
+    let mut bundles = plan_bundle_footprints(&ledger_keys, split_limit)
+        .map_err(|error| BundleCommandError::Invalid(error.to_string()))?;
+    if !urgency.is_empty() {
+        bundles.sort_by_key(|bundle| {
+            let encoded = bundle
+                .keys
+                .first()
+                .and_then(|key| key.to_xdr_base64(Limits::none()).ok())
+                .unwrap_or_default();
+            (urgency.get(&encoded).copied().unwrap_or(4), encoded)
+        });
+    }
+
     let account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(source_key.0)));
     let account_key = LedgerKey::Account(LedgerKeyAccount {
         account_id: account_id.clone(),
@@ -311,6 +359,9 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
     let mut sequence = account_entry.seq_num.0;
     let mut outputs = Vec::with_capacity(bundles.len());
     let mut total_fee_stroops = 0u64;
+    let mut included_entries = Vec::new();
+    let mut deferred_entries = Vec::new();
+    let mut deferred_after_budget = false;
     for bundle in bundles {
         sequence = sequence.checked_add(1).ok_or_else(|| {
             BundleCommandError::Invalid("source account sequence overflow".to_string())
@@ -344,6 +395,21 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
                 total_transaction_fee
             ))
         })?;
+        let within_budget = args
+            .budget_stroops
+            .is_none_or(|budget| total_fee_stroops.saturating_add(total_transaction_fee) <= budget);
+        if !within_budget {
+            deferred_after_budget = true;
+        }
+        let ids = bundle.keys.iter().map(|key| {
+            key.to_xdr_base64(Limits::none())
+                .unwrap_or_else(|_| "<invalid-key-xdr>".to_string())
+        });
+        if deferred_after_budget {
+            deferred_entries.extend(ids);
+            continue;
+        }
+        included_entries.extend(ids);
         let transaction_data = match simulation.transaction_data {
             Some(data_xdr) => {
                 let data = SorobanTransactionData::from_xdr_base64(&data_xdr, Limits::none())
@@ -406,6 +472,8 @@ pub(crate) async fn run_bundle_inner(args: BundleArgs) -> Result<BundleOutput, B
         max_entries_per_transaction: MAX_BUNDLE_FOOTPRINT_ENTRIES,
         signed: false,
         total_fee_stroops,
+        included_entries,
+        deferred_entries,
         transactions: outputs,
         batches,
     })

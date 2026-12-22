@@ -15,16 +15,7 @@ use crate::commands::{
     EXIT_CRITICAL_OR_ARCHIVED, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
 };
 use crate::config::load_manifest;
-use crate::formatters::{render_text_with_options, JsonTTLReport};
-
-#[derive(Serialize)]
-struct ContractResult {
-    id: String,
-    name: Option<String>,
-    status: Option<RiskLevel>,
-    report: Option<JsonTTLReport>,
-    error: Option<String>,
-}
+use crate::formatters::{render_text_with_options, ContractResult, JsonTTLReport};
 
 #[derive(Default, Serialize)]
 struct Summary {
@@ -37,6 +28,13 @@ struct Summary {
 }
 
 impl Summary {
+    fn description(&self) -> String {
+        format!(
+            "{} contracts, {} OK, {} WARN, {} CRITICAL, {} ARCHIVED, {} FAILED",
+            self.total, self.ok, self.warn, self.critical, self.archived, self.failed
+        )
+    }
+
     fn exit_code(&self) -> i32 {
         if self.failed > 0 {
             EXIT_RPC_FAILURE
@@ -89,7 +87,7 @@ pub async fn run_check(args: CheckArgs) -> i32 {
         }
     };
     let scan = ScanContractUseCase::new(reader);
-    let json = args.format == "json";
+    let text = args.format == "text";
     let mut overall = FleetReport {
         contracts: Vec::with_capacity(fleet.contracts.len()),
         summary: Summary {
@@ -103,7 +101,7 @@ pub async fn run_check(args: CheckArgs) -> i32 {
     let mut histogram_velocity: f64 = 5.0;
     for contract in fleet.contracts {
         let id = contract.request.contract_id_strkey.clone();
-        if !json {
+        if text {
             if let Some(name) = &contract.name {
                 println!("=== {name} ({id}) ===");
             } else {
@@ -138,12 +136,12 @@ pub async fn run_check(args: CheckArgs) -> i32 {
                         ));
                     }
                 }
-                if !json {
+                if text {
                     println!("{}", render_text_with_options(&report, args.no_color));
                 }
                 (
                     Some(status),
-                    json.then(|| JsonTTLReport::from(&report)),
+                    (!text).then(|| JsonTTLReport::from(&report)),
                     None,
                 )
             }
@@ -162,13 +160,13 @@ pub async fn run_check(args: CheckArgs) -> i32 {
                     }
                     _ => "Contract scan failed".to_owned(),
                 };
-                if !json {
+                if text {
                     println!("Error: {error}");
                 }
                 (None, None, Some(error))
             }
         };
-        if json {
+        if !text {
             overall.contracts.push(ContractResult {
                 id,
                 name: contract.name,
@@ -195,7 +193,20 @@ pub async fn run_check(args: CheckArgs) -> i32 {
             overall.expiration_histogram = Some(hist.buckets);
         }
     }
-    if json {
+    if args.format == "html" {
+        println!(
+            "{}",
+            crate::formatters::html::render_fleet(
+                &overall.contracts,
+                &overall.summary.description()
+            )
+        );
+    } else if args.format == "sonarqube" {
+        println!(
+            "{}",
+            crate::formatters::sonarqube::render_fleet(&overall.contracts, &args.config)
+        );
+    } else if args.format == "json" {
         match serde_json::to_string_pretty(&overall) {
             Ok(output) => println!("{output}"),
             Err(error) => {
@@ -204,11 +215,7 @@ pub async fn run_check(args: CheckArgs) -> i32 {
             }
         }
     } else {
-        let s = &overall.summary;
-        println!(
-            "Overall summary: {} contracts, {} OK, {} WARN, {} CRITICAL, {} ARCHIVED, {} FAILED",
-            s.total, s.ok, s.warn, s.critical, s.archived, s.failed
-        );
+        println!("Overall summary: {}", overall.summary.description());
         if let Some(buckets) = &overall.expiration_histogram {
             println!("Expiration histogram:");
             for bucket in buckets {

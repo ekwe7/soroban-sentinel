@@ -32,10 +32,12 @@ fn systemd_file_contains_hardening_and_user() {
 
     let mut command = Command::cargo_bin("sentinel").unwrap();
     command
-        .args(["install-service", "--systemd", "--manifest"])
+        .args(["install-service", "--systemd", "--config"])
         .arg(&manifest)
         .arg("--user")
         .arg("sentinel")
+        .arg("--metrics-addr")
+        .arg("127.0.0.1:9100")
         .arg("--output-dir")
         .arg(&output_dir)
         .assert()
@@ -44,10 +46,14 @@ fn systemd_file_contains_hardening_and_user() {
     let target = output_dir.join("sentinel.service");
     let content = fs::read_to_string(&target).unwrap();
     assert!(content.contains("NoNewPrivileges=true"));
-    assert!(content.contains("ProtectSystem=full"));
+    assert!(content.contains("ProtectSystem=strict"));
+    assert!(content.contains("PrivateTmp=true"));
     assert!(content.contains("Restart=on-failure"));
     assert!(content.contains("User=sentinel"));
-    assert!(content.contains("watch --config"));
+    assert!(content.contains("ExecStartPre=") && content.contains(" dry-run --config "));
+    assert!(
+        content.contains("watch --config") && content.contains("--metrics-addr 127.0.0.1:9100")
+    );
 
     #[cfg(unix)]
     {
@@ -73,8 +79,10 @@ fn launchd_file_contains_required_keys() {
 
     let mut command = Command::cargo_bin("sentinel").unwrap();
     command
-        .args(["install-service", "--launchd", "--manifest"])
+        .args(["install-service", "--launchd", "--config"])
         .arg(&manifest)
+        .arg("--metrics-addr")
+        .arg("127.0.0.1:9100")
         .arg("--output-dir")
         .arg(&output_dir)
         .assert()
@@ -85,6 +93,7 @@ fn launchd_file_contains_required_keys() {
     assert!(content.contains("<key>KeepAlive</key>"));
     assert!(content.contains("<key>StandardOutPath</key>"));
     assert!(content.contains("<key>EnvironmentVariables</key>"));
+    assert!(content.contains("<string>--metrics-addr</string><string>127.0.0.1:9100</string>"));
 
     #[cfg(unix)]
     {
@@ -137,6 +146,67 @@ fn stdout_prints_valid_systemd_when_no_output_directory_is_used() {
         .assert()
         .success()
         .stdout(predicate::str::contains("[Service]"))
+        .stdout(predicate::str::contains("User=sentinel"))
         .stdout(predicate::str::contains("NoNewPrivileges=true"));
+    fs::remove_file(manifest).unwrap();
+}
+
+#[test]
+fn invalid_metrics_address_is_rejected() {
+    let manifest = fixture_manifest();
+    let mut command = Command::cargo_bin("sentinel").unwrap();
+    command
+        .args(["install-service", "--systemd", "--config"])
+        .arg(&manifest)
+        .args(["--metrics-addr", "not-an-address"])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("invalid --metrics-addr"));
+    fs::remove_file(manifest).unwrap();
+}
+
+#[test]
+fn dry_run_prints_unit_without_writing_file() {
+    let manifest = fixture_manifest();
+    let output_dir = std::env::temp_dir().join(format!(
+        "sentinel-service-dry-run-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut command = Command::cargo_bin("sentinel").unwrap();
+    command
+        .args(["install-service", "--systemd", "--config"])
+        .arg(&manifest)
+        .arg("--output-dir")
+        .arg(&output_dir)
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ProtectSystem=strict"))
+        .stdout(predicate::str::contains("ExecStartPre="));
+    assert!(!output_dir.exists());
+    fs::remove_file(manifest).unwrap();
+}
+
+#[test]
+fn dry_run_prints_plist_without_writing_file() {
+    let manifest = fixture_manifest();
+    let output_dir = std::env::temp_dir().join(format!(
+        "sentinel-service-plist-dry-run-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut command = Command::cargo_bin("sentinel").unwrap();
+    command
+        .args(["install-service", "--launchd", "--config"])
+        .arg(&manifest)
+        .arg("--output-dir")
+        .arg(&output_dir)
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("<plist"))
+        .stdout(predicate::str::contains("</plist>"));
+    assert!(!output_dir.exists());
     fs::remove_file(manifest).unwrap();
 }
