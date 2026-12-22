@@ -1,13 +1,14 @@
 use std::time::Duration;
 
 use comfy_table::Table;
+use sentinel_core::domain::init_footprint::predict_initial_footprint;
 use sentinel_core::{
     derive_contract_instance_key, derive_persistent_key_from_scval, derive_persistent_symbol_key,
     derive_persistent_xdr_key, parse_contract_id, parse_key_expr, Durability, EntryType,
     LedgerReader, SorobanRpcClient,
 };
 use serde::Serialize;
-use stellar_xdr::curr::{LedgerEntryData, LedgerKey, Limits, ReadXdr, WriteXdr};
+use stellar_xdr::curr::{LedgerEntryData, LedgerKey, Limits, ReadXdr, ScVal, ScVec, WriteXdr};
 
 use crate::{
     args::EstimateGasArgs,
@@ -51,6 +52,8 @@ struct EstimateReport {
     inclusion_fee_percentile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inclusion_fee_stroops: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    constructor_footprint_bytes: Option<usize>,
     entries: Vec<EntryEstimate>,
 }
 
@@ -59,6 +62,27 @@ pub async fn run_estimate_gas(args: EstimateGasArgs) -> i32 {
         eprintln!("Error: --extend-by must be greater than 0");
         return EXIT_INVALID_ARGS;
     }
+    let constructor_footprint_bytes = if let Some(encoded) = &args.constructor_args {
+        let limits = Limits {
+            depth: 64,
+            len: encoded.len(),
+        };
+        // Accept the raw argument list and a vector wrapped in an ScVal.
+        let values = match ScVec::from_xdr_base64(encoded, limits.clone()) {
+            Ok(values) => values,
+            Err(_) => match ScVal::from_xdr_base64(encoded, limits) {
+                Ok(ScVal::Vec(Some(values))) => values,
+                _ => {
+                    eprintln!("Error: --constructor-args must be a base64 XDR argument vector");
+                    return EXIT_INVALID_ARGS;
+                }
+            },
+        };
+        // The instance scan does not fetch WASM. Report only the instance portion.
+        Some(predict_initial_footprint(0, &values).contract_instance_bytes)
+    } else {
+        None
+    };
     let contract_id = match parse_contract_id(&args.contract_id) {
         Ok(contract_id) => contract_id,
         Err(error) => {
@@ -250,6 +274,7 @@ pub async fn run_estimate_gas(args: EstimateGasArgs) -> i32 {
         estimate_method: "planning heuristic: 75,000 base CPU + 50,000 per footprint entry + 100 per entry-XDR byte; byte counts use canonical XDR",
         inclusion_fee_percentile: args.fee_percentile,
         inclusion_fee_stroops,
+        constructor_footprint_bytes,
         entries: estimates,
     };
     if args.format == "json" {
@@ -311,6 +336,9 @@ fn print_text(report: &EstimateReport) {
         ]);
     }
     println!("{table}");
+    if let Some(bytes) = report.constructor_footprint_bytes {
+        println!("Constructor footprint: {bytes} bytes (instance only, excludes WASM)");
+    }
     println!(
         "Recommended with {}% buffer: CPU {}, read {} B, write {} B",
         report.safety_buffer_percent,

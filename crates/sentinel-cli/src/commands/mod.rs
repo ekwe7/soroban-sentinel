@@ -2,6 +2,7 @@
 
 pub mod audit_keys;
 pub mod benchmark_rpc;
+pub mod budget;
 pub mod bump;
 pub mod bundle;
 pub mod check;
@@ -29,6 +30,7 @@ pub mod tui;
 
 pub use audit_keys::run_audit_keys;
 pub use benchmark_rpc::run_benchmark_rpc;
+pub use budget::run_budget;
 pub use bump::run_bump;
 pub use bundle::run_bundle;
 pub use check::run_check;

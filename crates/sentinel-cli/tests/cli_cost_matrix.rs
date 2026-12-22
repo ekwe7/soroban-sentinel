@@ -78,6 +78,7 @@ async fn json_reports_custom_tiers_and_compares_equal_horizons() {
     let matrix: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
     let horizon = 90 * 17_280;
     let rent = bytes * (horizon - 1);
+    assert!(matrix.get("durability_migration").is_none());
     assert_eq!(matrix["contract_id"], contract);
     assert_eq!(matrix["ledger_seconds"], 5.0);
     assert_eq!(matrix["minimum_account_reserve_stroops"], 10_000_000);
@@ -119,4 +120,45 @@ fn zero_day_tier_is_rejected() {
         .assert()
         .code(10)
         .stderr(predicate::str::contains("0"));
+}
+
+#[tokio::test]
+async fn migration_compares_annual_rent_for_equivalent_data() {
+    let (server, contract, bytes) = mock_contract().await;
+    let run = |format: &str| {
+        Command::cargo_bin("sentinel")
+            .unwrap()
+            .args([
+                "cost-matrix",
+                &contract,
+                "--rpc-url",
+                &server.uri(),
+                "--tiers",
+                "365",
+                "--include-migration",
+                "--format",
+                format,
+            ])
+            .assert()
+            .success()
+    };
+    let result = run("json");
+    let matrix: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let row = &matrix["durability_migration"][0];
+    assert_eq!(row["from"], "persistent");
+    assert_eq!(row["to"], "temporary");
+    let annual = bytes * 1000 * 6_307_200;
+    assert_eq!(
+        row["source_annual_rent_stroops"],
+        annual.div_ceil(1024 * 1215)
+    );
+    assert_eq!(
+        row["target_annual_rent_stroops"],
+        annual.div_ceil(1024 * 2430)
+    );
+    run("text")
+        .stdout(predicate::str::contains("Durability migration"))
+        .stdout(predicate::str::contains(
+            "Temporary entries are permanently evicted",
+        ));
 }

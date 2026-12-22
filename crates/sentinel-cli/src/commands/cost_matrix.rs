@@ -6,16 +6,20 @@ use sentinel_core::domain::budget::{
     break_even_transaction_fee, duration_ledgers, extension_budget, BudgetEntry, BudgetRates,
 };
 use sentinel_core::domain::TARGET_LEDGER_CLOSE_SECONDS;
+use sentinel_core::domain::{
+    Durability, DurabilityMigrationAnalysis, MigrationRequest, NetworkLimits, RentRates,
+};
 use sentinel_core::error::SentinelError;
 use sentinel_core::usecases::{ScanContractUseCase, ScanRequest};
 use serde::Serialize;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::args::CostMatrixArgs;
 use crate::commands::{resolve_rpc_url, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE};
 
 const STROOPS_PER_XLM: u128 = 10_000_000;
 
-fn xlm(stroops: u128) -> String {
+pub(super) fn xlm(stroops: u128) -> String {
     format!(
         "{}.{:07}",
         stroops / STROOPS_PER_XLM,
@@ -48,6 +52,15 @@ struct Comparison {
 }
 
 #[derive(Serialize)]
+struct Migration {
+    entry: String,
+    current_durability: Durability,
+    days: u32,
+    #[serde(flatten)]
+    analysis: DurabilityMigrationAnalysis,
+}
+
+#[derive(Serialize)]
 struct Matrix {
     contract_id: String,
     network: String,
@@ -61,6 +74,8 @@ struct Matrix {
     incremental_extension_reserve_stroops: u128,
     tiers: Vec<Tier>,
     comparisons: Vec<Comparison>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    durability_migration: Option<Vec<Migration>>,
     assumptions: &'static str,
 }
 
@@ -106,6 +121,24 @@ pub async fn run_cost_matrix(mut args: CostMatrixArgs) -> i32 {
         }
     };
 
+    let mut migrations = args.include_migration.then(Vec::new);
+    // Fixed planning assumptions, consistent with the matrix's default network rates.
+    let limits = NetworkLimits {
+        max_entry_ttl: 6_312_000,
+        min_persistent_ttl: 120_960,
+        min_temporary_ttl: 16,
+        max_contract_data_entry_bytes: 65_536,
+        protocol_version: 23,
+    };
+    let rent = RentRates {
+        fee_per_rent_kib_stroops: args.rent_rate_per_kib,
+        persistent_denominator: NonZeroU64::from(
+            NonZeroU32::new(args.persistent_rent_denominator).expect("validated divisor"),
+        ),
+        temporary_denominator: NonZeroU64::new(2430).unwrap(),
+        ledgers_per_year: NonZeroU32::new(6_307_200).unwrap(),
+        code_rent_discount: NonZeroU32::MIN,
+    };
     let mut entries = Vec::new();
     let mut included_entries = Vec::new();
     let mut skipped_entries = Vec::new();
@@ -115,6 +148,31 @@ pub async fn run_cost_matrix(mut args: CostMatrixArgs) -> i32 {
             u32::try_from(entry.remaining_ledgers),
         ) {
             if entry.live_until_ledger != 0 {
+                if let Some(rows) = &mut migrations {
+                    // Instance bytes pay persistent rates. Model equivalent data placed
+                    // in separate keys, never an in-place change to an instance's TTL.
+                    for (&days, &horizon_ledgers) in args.tiers.iter().zip(&ledgers) {
+                        let request = MigrationRequest {
+                            byte_size,
+                            horizon_ledgers,
+                            from: Durability::Persistent,
+                            to: Durability::Temporary,
+                            replaceable: false,
+                        };
+                        match DurabilityMigrationAnalysis::analyze(request, &rent, &limits) {
+                            Ok(analysis) => rows.push(Migration {
+                                entry: entry.key_identifier.clone(),
+                                current_durability: entry.durability,
+                                days,
+                                analysis,
+                            }),
+                            Err(error) => {
+                                eprintln!("Error: {error}");
+                                return EXIT_INVALID_ARGS;
+                            }
+                        }
+                    }
+                }
                 entries.push(BudgetEntry {
                     byte_size,
                     prepaid_ledgers,
@@ -151,6 +209,7 @@ pub async fn run_cost_matrix(mut args: CostMatrixArgs) -> i32 {
         incremental_extension_reserve_stroops: 0,
         tiers: Vec::new(),
         comparisons: Vec::new(),
+        durability_migration: migrations,
         assumptions: "Planning estimates use fixed fee inputs, scanned XDR sizes and one batch per checkpoint. Check network TTL and footprint limits before using a tier.",
     };
     for (i, (&days, &horizon)) in args.tiers.iter().zip(&ledgers).enumerate() {
@@ -262,5 +321,25 @@ fn render_text(matrix: &Matrix) {
             ]);
         }
         println!("{comparisons}");
+    }
+    if let Some(rows) = &matrix.durability_migration {
+        println!("Durability migration (equivalent data in separate keys, annual rent in stroops)");
+        for row in rows {
+            let a = &row.analysis;
+            println!(
+                "{} ({}), {} days: Persistent {} -> Temporary {} (delta {:+})",
+                row.entry,
+                row.current_durability,
+                row.days,
+                a.source_annual_rent_stroops,
+                a.target_annual_rent_stroops,
+                a.annual_rent_delta_stroops
+            );
+        }
+        let warnings: std::collections::BTreeSet<_> =
+            rows.iter().flat_map(|r| &r.analysis.warnings).collect();
+        for warning in warnings {
+            println!("Warning: {warning}");
+        }
     }
 }
