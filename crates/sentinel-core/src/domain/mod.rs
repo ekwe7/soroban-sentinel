@@ -29,6 +29,7 @@ pub mod probabilistic_ttl;
 pub mod recommend;
 pub mod restore;
 pub mod restore_fee;
+pub mod restore_roi;
 pub mod risk;
 pub(crate) mod scenario;
 pub mod shadow_keys;
@@ -100,6 +101,9 @@ pub use recommend::{
 };
 pub use restore::{plan_restore_footprint, RestoreError, RestorePlan};
 pub use restore_fee::{RestoreFee, RestoreFeeCalculator, RestoreFeeError};
+pub use restore_roi::{
+    analyze_restore_roi, RestoreRoiRecommendation, RestoreRoiReport, RestoreRoiRequest,
+};
 pub use risk::{
     evaluate_risk, evaluate_risk_for_durability, RiskLevel, ThresholdConfig, ThresholdOverride,
     DEFAULT_CRITICAL_LEDGERS, DEFAULT_WARNING_LEDGERS,
