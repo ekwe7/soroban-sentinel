@@ -864,7 +864,11 @@ pub struct BundleArgs {
     pub split: bool,
 
     /// Maximum serialized transaction envelope size in bytes per batch
-    #[arg(long = "max-envelope-bytes", default_value_t = 100000, value_name = "BYTES")]
+    #[arg(
+        long = "max-envelope-bytes",
+        default_value_t = 100000,
+        value_name = "BYTES"
+    )]
     pub max_envelope_bytes: usize,
 }
 

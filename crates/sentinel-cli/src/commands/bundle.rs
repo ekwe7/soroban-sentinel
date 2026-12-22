@@ -9,8 +9,8 @@ use sentinel_core::adapters::{
     parse_contract_id, validate_rpc_url, SorobanRpcClient, MAX_RPC_RESPONSE_BYTES,
 };
 use sentinel_core::domain::{
-    plan_bundle_footprints, BundleFootprint, MAX_BUNDLE_FOOTPRINT_ENTRIES, pack_extension_batches,
-    StorageEntry, EntryType, Durability,
+    pack_extension_batches, plan_bundle_footprints, BundleFootprint, Durability, EntryType,
+    StorageEntry, MAX_BUNDLE_FOOTPRINT_ENTRIES,
 };
 use sentinel_core::ports::LedgerReader;
 use serde::{Deserialize, Serialize};
