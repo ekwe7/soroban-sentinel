@@ -6,8 +6,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use stellar_xdr::curr::{
     Hash, MuxedAccount, ReadXdr, Transaction, TransactionEnvelope, TransactionExt,
-    TransactionResult, TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
-    WriteXdr,
+    TransactionResult, TransactionResultCode, TransactionResultResult, TransactionSignaturePayload,
+    TransactionSignaturePayloadTaggedTransaction, WriteXdr,
 };
 
 use super::{safe_xdr_limits, SorobanRpcClient};
@@ -73,6 +73,28 @@ pub(super) fn transaction_hash(envelope: &str, passphrase: &str) -> SentinelResu
     Ok(format!("{:x}", Sha256::digest(payload)))
 }
 
+fn rejection(tx_hash: &str, xdr: Option<&str>) -> SentinelError {
+    let result =
+        xdr.and_then(|value| TransactionResult::from_xdr_base64(value, safe_xdr_limits()).ok());
+    let code = result.as_ref().map(|r| r.result.discriminant());
+    let inner_bad_seq = matches!(
+        result.map(|r| r.result),
+        Some(TransactionResultResult::TxFeeBumpInnerFailed(pair))
+            if pair.result.result.discriminant() == TransactionResultCode::TxBadSeq
+    );
+    // A signed envelope cannot be repaired by resending it.
+    if code == Some(TransactionResultCode::TxBadSeq) || inner_bad_seq {
+        SentinelError::TransactionSequenceMismatch {
+            tx_hash: tx_hash.to_owned(),
+        }
+    } else {
+        SentinelError::TransactionRejected {
+            tx_hash: tx_hash.to_owned(),
+            code,
+        }
+    }
+}
+
 #[async_trait]
 impl TransactionSubmitter for SorobanRpcClient {
     async fn submit(
@@ -82,27 +104,22 @@ impl TransactionSubmitter for SorobanRpcClient {
         policy: SubmissionPolicy,
     ) -> SentinelResult<SubmissionOutcome> {
         let tx_hash = transaction_hash(signed_envelope, network_passphrase)?;
+        let retries = policy
+            .try_again_later_retries
+            .unwrap_or_else(|| self.retry_policy().max_retries.saturating_sub(1));
         let send = tokio::time::timeout(policy.send_timeout, async {
-            for attempt in 1..=self.retry_policy().max_retries.max(1) {
+            for attempt in 0..=retries {
                 match self
                     .send_rpc_request("sendTransaction", json!({"transaction": signed_envelope}))
                     .await?
                 {
                     SendResult::Pending | SendResult::Duplicate => return Ok(()),
-                    SendResult::TryAgainLater if attempt < self.retry_policy().max_retries => {
-                        tokio::time::sleep(self.retry_policy().next_delay(attempt, None)).await;
+                    SendResult::TryAgainLater if attempt < retries => {
+                        tokio::time::sleep(self.retry_policy().next_delay(attempt + 1, None)).await;
                     }
                     SendResult::TryAgainLater => break,
                     SendResult::Error { error_result_xdr } => {
-                        let code = error_result_xdr
-                            .and_then(|xdr| {
-                                TransactionResult::from_xdr_base64(xdr, safe_xdr_limits()).ok()
-                            })
-                            .map(|result| result.result.discriminant());
-                        return Err(SentinelError::TransactionRejected {
-                            tx_hash: tx_hash.clone(),
-                            code,
-                        });
+                        return Err(rejection(&tx_hash, error_result_xdr.as_deref()));
                     }
                 }
             }

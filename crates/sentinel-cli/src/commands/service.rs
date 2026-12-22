@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::args::InstallServiceArgs;
@@ -10,6 +11,31 @@ use crate::config::load_manifest;
 pub fn run_install_service(args: InstallServiceArgs) -> i32 {
     if args.systemd && args.launchd {
         eprintln!("Error: --systemd and --launchd are mutually exclusive");
+        return 10;
+    }
+
+    let metrics_addr = match args.metrics_addr.as_deref() {
+        Some(value) => match value.parse::<SocketAddr>() {
+            Ok(address) => Some(address.to_string()),
+            Err(error) => {
+                eprintln!("Error: invalid --metrics-addr '{value}': {error}");
+                return 10;
+            }
+        },
+        None => None,
+    };
+
+    let service_user = args.user.as_deref().unwrap_or("sentinel");
+    if service_user.eq_ignore_ascii_case("root") || service_user == "0" {
+        eprintln!("Error: --user must name a non-root account");
+        return 10;
+    }
+    if service_user.is_empty()
+        || !service_user.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-' | '@' | '$')
+        })
+    {
+        eprintln!("Error: --user contains invalid characters");
         return 10;
     }
 
@@ -24,7 +50,7 @@ pub fn run_install_service(args: InstallServiceArgs) -> i32 {
         return 10;
     };
 
-    let manifest = match canonical_regular_file(&args.manifest) {
+    let manifest = match canonical_regular_file(&args.config) {
         Ok(path) => path,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -67,9 +93,9 @@ pub fn run_install_service(args: InstallServiceArgs) -> i32 {
     };
 
     let rendered = if service_type == "systemd" {
-        render_systemd(&binary, &manifest, args.user.as_deref())
+        render_systemd(&binary, &manifest, service_user, metrics_addr.as_deref())
     } else {
-        render_launchd(&binary, &manifest)
+        render_launchd(&binary, &manifest, metrics_addr.as_deref())
     };
 
     if let Err(error) = validate_generated(service_type, &rendered) {
@@ -83,7 +109,9 @@ pub fn run_install_service(args: InstallServiceArgs) -> i32 {
         "com.soroban.sentinel.plist"
     };
 
-    if let Some(output_dir) = args.output_dir {
+    if args.dry_run {
+        print!("{rendered}");
+    } else if let Some(output_dir) = args.output_dir {
         if let Err(error) = write_service(&output_dir, filename, service_type, &rendered) {
             eprintln!("Error: {error}");
             return 10;
@@ -107,17 +135,31 @@ fn canonical_regular_file(path: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("could not resolve manifest path: {error}"))
 }
 
-fn render_systemd(binary: &Path, manifest: &Path, user: Option<&str>) -> String {
-    let user_line = user.map_or_else(String::new, |value| format!("User={value}\n"));
+fn render_systemd(
+    binary: &Path,
+    manifest: &Path,
+    user: &str,
+    metrics_addr: Option<&str>,
+) -> String {
+    let metrics_arg = metrics_addr.map_or_else(String::new, |address| {
+        format!(" --metrics-addr {}", escape_systemd_value(address))
+    });
+    let binary = escape_systemd(binary);
+    let manifest = escape_systemd(manifest);
     format!(
-        "[Unit]\nDescription=Soroban Sentinel autonomous TTL monitor\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n{user_line}ExecStart={} watch --config {}\nRestart=on-failure\nRestartSec=30\nNoNewPrivileges=true\nProtectSystem=full\nPrivateTmp=true\nProtectHome=true\n\n[Install]\nWantedBy=multi-user.target\n",
-        escape_systemd(binary), escape_systemd(manifest)
+        "[Unit]\nDescription=Soroban Sentinel autonomous TTL monitor\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser={user}\nExecStartPre={binary} dry-run --config {manifest}\nExecStart={binary} watch --config {manifest}{metrics_arg}\nRestart=on-failure\nRestartSec=30\nNoNewPrivileges=true\nProtectSystem=strict\nPrivateTmp=true\nProtectHome=true\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
-fn render_launchd(binary: &Path, manifest: &Path) -> String {
+fn render_launchd(binary: &Path, manifest: &Path, metrics_addr: Option<&str>) -> String {
+    let metrics_args = metrics_addr.map_or_else(String::new, |address| {
+        format!(
+            "<string>--metrics-addr</string><string>{}</string>",
+            xml_escape(address)
+        )
+    });
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.soroban.sentinel</string>\n  <key>ProgramArguments</key><array><string>{}</string><string>watch</string><string>--config</string><string>{}</string></array>\n  <key>KeepAlive</key><true/>\n  <key>RunAtLoad</key><true/>\n  <key>StandardOutPath</key><string>/tmp/soroban-sentinel.log</string>\n  <key>StandardErrorPath</key><string>/tmp/soroban-sentinel.err.log</string>\n  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>\n</dict>\n</plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.soroban.sentinel</string>\n  <key>ProgramArguments</key><array><string>{}</string><string>watch</string><string>--config</string><string>{}</string>{metrics_args}</array>\n  <key>KeepAlive</key><true/>\n  <key>RunAtLoad</key><true/>\n  <key>StandardOutPath</key><string>/tmp/soroban-sentinel.log</string>\n  <key>StandardErrorPath</key><string>/tmp/soroban-sentinel.err.log</string>\n  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>\n</dict>\n</plist>\n",
         xml_escape(&binary.to_string_lossy()), xml_escape(&manifest.to_string_lossy())
     )
 }
@@ -126,6 +168,10 @@ fn escape_systemd(path: &Path) -> String {
     path.to_string_lossy()
         .replace('%', "%%")
         .replace(' ', "\\x20")
+}
+
+fn escape_systemd_value(value: &str) -> String {
+    value.replace('%', "%%").replace(' ', "\\x20")
 }
 
 fn xml_escape(value: &str) -> String {
@@ -147,7 +193,10 @@ fn validate_generated(service_type: &str, rendered: &str) -> Result<(), String> 
             "[Install]",
             "Restart=on-failure",
             "NoNewPrivileges=true",
-            "ProtectSystem=full",
+            "ProtectSystem=strict",
+            "PrivateTmp=true",
+            "ExecStartPre=",
+            "User=",
             "ExecStart=",
         ] {
             if !rendered.contains(required) {

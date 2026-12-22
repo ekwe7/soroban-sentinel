@@ -263,6 +263,61 @@ pub fn render_html(report: &TTLReport) -> String {
     out
 }
 
+pub(crate) fn render_fleet(contracts: &[super::ContractResult], summary: &str) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soroban Sentinel Fleet Report</title><style>{STYLES}</style></head>
+<body><main class="report"><header class="report-header">
+<h1>Soroban Sentinel Fleet Report</h1><p>{}</p></header>
+"#,
+        escape_html(summary)
+    );
+    for contract in contracts {
+        let name = escape_html(contract.name.as_deref().unwrap_or("Contract"));
+        let id = escape_html(&contract.id);
+        let _ = writeln!(out, r#"<section><h2>{name}</h2><p class="mono">{id}</p>"#);
+        if let Some(status) = contract.status {
+            let _ = writeln!(
+                out,
+                r#"<span class="badge badge-{}">{status}</span>"#,
+                status_class(status)
+            );
+        }
+        if let Some(error) = &contract.error {
+            let _ = writeln!(out, "<p>FAILED: {}</p>", escape_html(error));
+        }
+        if let Some(report) = &contract.report {
+            let _ = writeln!(
+                out,
+                "<p>{} · Ledger {}</p>",
+                escape_html(&report.network),
+                report.latest_ledger
+            );
+            out.push_str("<table><thead><tr><th>Entry</th><th>Status</th><th>Live until</th><th>Ledgers remaining</th></tr></thead><tbody>");
+            for entry in &report.entries {
+                let _ = writeln!(
+                    out,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&entry.identifier),
+                    escape_html(&entry.status),
+                    entry.live_until_ledger,
+                    entry.remaining_ledgers
+                );
+            }
+            out.push_str("</tbody></table>");
+            for warning in &report.warnings {
+                let _ = writeln!(out, "<p>{}</p>", escape_html(warning));
+            }
+        }
+        out.push_str("</section>\n");
+    }
+    out.push_str("</main></body></html>");
+    out
+}
+
 fn status_class(status: RiskLevel) -> &'static str {
     match status {
         RiskLevel::Ok => "ok",

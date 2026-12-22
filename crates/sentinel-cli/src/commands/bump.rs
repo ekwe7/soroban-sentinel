@@ -26,6 +26,10 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
         eprintln!("Error: --extend-to must be greater than 0");
         return EXIT_INVALID_ARGS;
     }
+    if args.budget_stroops == Some(0) {
+        eprintln!("Error: --budget-stroops must be greater than 0");
+        return EXIT_INVALID_ARGS;
+    }
     if args.submit && args.max_fee.is_none() {
         eprintln!("Error: --max-fee is required with --submit");
         return EXIT_INVALID_ARGS;
@@ -91,6 +95,8 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
         source_account: args.source_account.clone(),
         extend_by: args.extend_to,
         base_fee,
+        budget_stroops: args.budget_stroops,
+        urgency_aware: args.urgency_aware,
         network: args.network.clone(),
         rpc_url: Some(rpc_url.clone()),
         split: false,

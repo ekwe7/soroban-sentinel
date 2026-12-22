@@ -8,6 +8,7 @@ pub mod ndjson;
 pub mod parquet;
 pub mod pushgateway;
 pub mod sarif;
+pub mod sonarqube;
 pub mod tabular;
 pub mod text;
 
@@ -24,3 +25,12 @@ pub use text::{
     format_with_commas, is_color_disabled, is_no_color_env, render_text, render_text_with_diff,
     render_text_with_diff_and_options, render_text_with_options,
 };
+
+#[derive(serde::Serialize)]
+pub(crate) struct ContractResult {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) status: Option<sentinel_core::RiskLevel>,
+    pub(crate) report: Option<JsonTTLReport>,
+    pub(crate) error: Option<String>,
+}

@@ -851,6 +851,14 @@ pub struct BundleArgs {
     #[arg(long, default_value_t = 100, value_name = "STROOPS")]
     pub base_fee: u32,
 
+    /// Maximum total simulated fee across included transactions, in stroops
+    #[arg(long, value_name = "STROOPS")]
+    pub budget_stroops: Option<u64>,
+
+    /// Prioritize entries by TTL urgency when applying the fee budget
+    #[arg(long)]
+    pub urgency_aware: bool,
+
     /// Target Stellar network
     #[arg(long, default_value = "testnet", value_name = "NETWORK")]
     pub network: String,
@@ -943,7 +951,7 @@ pub struct CheckArgs {
     pub config: std::path::PathBuf,
 
     /// Report format
-    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "html", "sonarqube"])]
     pub format: String,
 
     /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
@@ -1087,6 +1095,14 @@ pub struct BumpArgs {
     #[arg(long, value_name = "STROOPS")]
     pub max_fee: Option<u64>,
 
+    /// Maximum total simulated fee across included entries, in stroops
+    #[arg(long, value_name = "STROOPS")]
+    pub budget_stroops: Option<u64>,
+
+    /// Prioritize entries by TTL urgency when applying the fee budget
+    #[arg(long)]
+    pub urgency_aware: bool,
+
     /// Use this getFeeStats percentile as the inclusion fee
     #[arg(long, value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
     pub fee_percentile: Option<String>,
@@ -1129,12 +1145,20 @@ pub struct InstallServiceArgs {
     pub launchd: bool,
 
     /// Path to the TOML fleet manifest
-    #[arg(long, value_name = "PATH")]
-    pub manifest: std::path::PathBuf,
+    #[arg(long = "config", alias = "manifest", value_name = "PATH")]
+    pub config: std::path::PathBuf,
+
+    /// Prometheus metrics bind address (IP:PORT or `[IPv6]:PORT`)
+    #[arg(long, value_name = "ADDR")]
+    pub metrics_addr: Option<String>,
 
     /// User account used by the service
     #[arg(long, value_name = "USER")]
     pub user: Option<String>,
+
+    /// Print the generated unit/plist to stdout without writing it
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Directory in which to write the generated service file
     #[arg(long, value_name = "DIR")]
