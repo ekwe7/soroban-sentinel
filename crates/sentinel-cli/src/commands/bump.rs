@@ -93,6 +93,8 @@ pub async fn run_bump(args: BumpArgs) -> i32 {
         base_fee,
         network: args.network.clone(),
         rpc_url: Some(rpc_url.clone()),
+        split: false,
+        max_envelope_bytes: 100000,
     };
 
     let output = match run_bundle_inner(bundle_args).await {

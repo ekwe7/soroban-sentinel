@@ -858,6 +858,14 @@ pub struct BundleArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+
+    /// Split entries into multiple transaction envelopes by envelope size
+    #[arg(long)]
+    pub split: bool,
+
+    /// Maximum serialized transaction envelope size in bytes per batch
+    #[arg(long = "max-envelope-bytes", default_value_t = 100000, value_name = "BYTES")]
+    pub max_envelope_bytes: usize,
 }
 
 /// Command-line arguments for the `sentinel restore` command.
