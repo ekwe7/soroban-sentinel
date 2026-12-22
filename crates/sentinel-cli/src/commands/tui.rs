@@ -27,9 +27,15 @@ impl Drop for TerminalGuard {
 }
 
 /// Runs the interactive TUI and returns the CLI exit code for the scan result.
-pub fn run_tui(report: TTLReport, thresholds: ThresholdConfig, network: &str) -> i32 {
+pub fn run_tui(
+    report: TTLReport,
+    raw_key_xdrs: Vec<String>,
+    thresholds: ThresholdConfig,
+    network: &str,
+    rpc_url: &str,
+) -> i32 {
     let status = report.overall_status;
-    match run_tui_inner(report, thresholds, network) {
+    match run_tui_inner(report, raw_key_xdrs, thresholds, network, rpc_url) {
         Ok(()) => match status {
             RiskLevel::Ok => EXIT_OK,
             RiskLevel::Warn => EXIT_WARN,
@@ -44,8 +50,10 @@ pub fn run_tui(report: TTLReport, thresholds: ThresholdConfig, network: &str) ->
 
 fn run_tui_inner(
     report: TTLReport,
+    raw_key_xdrs: Vec<String>,
     thresholds: ThresholdConfig,
     network: &str,
+    rpc_url: &str,
 ) -> Result<(), String> {
     enable_raw_mode().map_err(|error| format!("failed to enable raw mode: {error}"))?;
     let _guard = TerminalGuard;
@@ -58,7 +66,7 @@ fn run_tui_inner(
     let mut terminal = Terminal::new(backend)
         .map_err(|error| format!("failed to initialize terminal: {error}"))?;
 
-    let mut app = App::new(report, thresholds, network);
+    let mut app = App::new(report, thresholds, network, rpc_url, raw_key_xdrs);
 
     loop {
         terminal
@@ -72,19 +80,11 @@ fn run_tui_inner(
         }
 
         match event::read().map_err(|error| format!("failed to read terminal event: {error}"))? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Up => app.move_up(),
-                KeyCode::Down => app.move_down(),
-                KeyCode::PageUp => app.page_up(),
-                KeyCode::PageDown => app.page_down(),
-                KeyCode::Tab => app.toggle_panel(),
-                KeyCode::BackTab => app.toggle_panel(),
-                KeyCode::Left => app.previous_sort_column(),
-                KeyCode::Right => app.next_sort_column(),
-                KeyCode::Char('s') | KeyCode::Char('S') => app.toggle_sort_direction(),
-                _ => {}
-            },
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if handle_key(&mut app, key.code) {
+                    break;
+                }
+            }
             // A redraw is enough to reflow widgets to the new terminal size.
             Event::Resize(_, _) => {}
             _ => {}
@@ -92,4 +92,29 @@ fn run_tui_inner(
     }
 
     Ok(())
+}
+
+/// Applies a pressed key and returns true when the dashboard should exit.
+pub fn handle_key(app: &mut App<'_>, code: KeyCode) -> bool {
+    if app.show_detail_modal {
+        if matches!(code, KeyCode::Enter | KeyCode::Esc) {
+            app.toggle_detail_modal();
+        }
+        return false;
+    }
+
+    match code {
+        KeyCode::Char('q') | KeyCode::Esc => return true,
+        KeyCode::Enter => app.toggle_detail_modal(),
+        KeyCode::Up => app.move_up(),
+        KeyCode::Down => app.move_down(),
+        KeyCode::PageUp => app.page_up(),
+        KeyCode::PageDown => app.page_down(),
+        KeyCode::Tab | KeyCode::BackTab => app.toggle_panel(),
+        KeyCode::Left => app.previous_sort_column(),
+        KeyCode::Right => app.next_sort_column(),
+        KeyCode::Char('s') | KeyCode::Char('S') => app.toggle_sort_direction(),
+        _ => {}
+    }
+    false
 }

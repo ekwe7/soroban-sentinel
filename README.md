@@ -403,8 +403,11 @@ The dashboard shows a scrollable table with entry key, durability, byte size,
 remaining ledgers, and health status, plus a color-coded TTL gauge for the
 selected key. Use `Up`/`Down` (or `PgUp`/`PgDn`) to navigate rows, `Left`/`Right`
 to change sort column, `s` to reverse the sort direction, `Tab` to switch between
-the table and detail panels, and `q` or `Esc` to exit. Window resize events are
-handled by reflowing the layout.
+the table and detail panels, and `Enter` to inspect the selected entry's full
+key label, raw XDR, decoded `ScVal`, durability, byte size, TTL, estimated expiry,
+and a ready-to-copy `stellar contract extend` command. Press `Enter` or `Esc` to
+close the inspector; with no modal open, `q` or `Esc` exits the dashboard.
+Window resize events are handled by reflowing the layout.
 
 The `tui` feature is disabled by default so the standard binary stays
 lightweight. Running `--tui` without the feature exits 10 with a rebuild hint;
