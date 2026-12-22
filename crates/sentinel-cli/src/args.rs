@@ -799,6 +799,10 @@ pub struct PrunePlanArgs {
     /// Critical threshold in ledgers used to classify remaining TTL
     #[arg(long, value_name = "LEDGERS")]
     pub critical_threshold: Option<u32>,
+
+    /// Operator recovery window in ledgers used for grace-period safety classification
+    #[arg(long = "grace-ledgers", value_name = "N")]
+    pub grace_ledgers: Option<u32>,
 }
 
 /// Command-line arguments for the cost-matrix command.
@@ -887,6 +891,18 @@ pub struct BundleArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+
+    /// Split entries into multiple transaction envelopes by envelope size
+    #[arg(long)]
+    pub split: bool,
+
+    /// Maximum serialized transaction envelope size in bytes per batch
+    #[arg(
+        long = "max-envelope-bytes",
+        default_value_t = 100000,
+        value_name = "BYTES"
+    )]
+    pub max_envelope_bytes: usize,
 }
 
 /// Command-line arguments for the `sentinel restore` command.
@@ -1061,6 +1077,14 @@ pub struct AuditKeysArgs {
     /// Maximum RPC retry attempts
     #[arg(long = "rpc-max-retries", value_name = "N")]
     pub rpc_max_retries: Option<u32>,
+
+    /// Check for storage keys shadowed across durability namespaces
+    #[arg(long = "check-shadowing")]
+    pub check_shadowing: bool,
+
+    /// Exit with a non-zero status when shadowed keys are detected
+    #[arg(long = "fail-on-collision")]
+    pub fail_on_collision: bool,
 }
 
 /// Command-line arguments for the `sentinel bump` command.

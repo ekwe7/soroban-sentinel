@@ -12,6 +12,7 @@ use sentinel_core::{
     derive_persistent_symbol_key, derive_persistent_xdr_key, derive_temporary_key_from_scval,
     derive_temporary_symbol_key, LedgerReader, SentinelError,
 };
+use sentinel_core::{detect_shadowed_keys, KeyCollisionKind};
 
 use crate::args::AuditKeysArgs;
 
@@ -60,6 +61,19 @@ fn render_text(report: &StorageAuditReport) -> String {
         ));
     }
     out.push_str("+----------------------+-------------+------------+------------------+----------------------------------------------------------+\n");
+    if !report.collisions.is_empty() {
+        out.push_str("Key Collisions (shadowing):\n");
+        for collision in &report.collisions {
+            let kind = match collision.kind {
+                KeyCollisionKind::CrossDurability => "cross_durability",
+                KeyCollisionKind::RawBytesSymbol => "raw_bytes_symbol",
+            };
+            out.push_str(&format!(
+                "  {} <-> {} ({})\n",
+                collision.first_key, collision.second_key, kind
+            ));
+        }
+    }
     for recommendation in &report.recommendations {
         out.push_str(&format!("Recommendation: {}\n", recommendation));
     }
@@ -317,6 +331,42 @@ pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
         ));
     }
 
+    let check_shadowing = args.check_shadowing || args.fail_on_collision;
+    let collisions = if check_shadowing {
+        let storage_entries: Vec<sentinel_core::domain::StorageEntry> = entries
+            .iter()
+            .map(|e| {
+                let durability = match e.durability.to_lowercase().as_str() {
+                    "persistent" => sentinel_core::Durability::Persistent,
+                    "temporary" => sentinel_core::Durability::Temporary,
+                    "instance" => sentinel_core::Durability::Instance,
+                    "code" => sentinel_core::Durability::Code,
+                    _ => sentinel_core::Durability::Persistent,
+                };
+                let entry_type = match durability {
+                    sentinel_core::Durability::Instance => {
+                        sentinel_core::domain::EntryType::ContractInstance
+                    }
+                    sentinel_core::Durability::Code => {
+                        sentinel_core::domain::EntryType::ContractCode
+                    }
+                    _ => sentinel_core::domain::EntryType::PersistentData,
+                };
+                sentinel_core::domain::StorageEntry::new(
+                    e.identifier.clone(),
+                    entry_type,
+                    durability,
+                    e.size_bytes,
+                    e.live_until_ledger,
+                    0,
+                )
+            })
+            .collect();
+        detect_shadowed_keys(&storage_entries)
+    } else {
+        Vec::new()
+    };
+
     let report = StorageAuditReport {
         contract_id: args.contract_id,
         network: args.network,
@@ -332,17 +382,29 @@ pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
         ),
         entries,
         recommendations,
+        collisions: collisions.clone(),
+        key_collisions: collisions.clone(),
+        shadow_collisions: collisions.clone(),
+        shadowed_keys: collisions.clone(),
+        key_collision_warnings: collisions.clone(),
+        shadow_warnings: collisions.clone(),
+    };
+
+    let exit_code = if check_shadowing && !collisions.is_empty() && args.fail_on_collision {
+        2
+    } else {
+        EXIT_OK
     };
 
     match args.format.to_lowercase().as_str() {
         "text" => {
             println!("{}", render_text(&report));
-            EXIT_OK
+            exit_code
         }
         "json" => match serde_json::to_string_pretty(&report) {
             Ok(json) => {
                 println!("{}", json);
-                EXIT_OK
+                exit_code
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
