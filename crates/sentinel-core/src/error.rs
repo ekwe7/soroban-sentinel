@@ -39,6 +39,10 @@ pub enum SentinelError {
         code: Option<stellar_xdr::curr::TransactionResultCode>,
     },
 
+    /// The caller must refresh the source sequence and rebuild and sign the envelope.
+    #[error("Transaction {tx_hash} rejected (tx_bad_seq): refresh the sequence and rebuild the signed envelope")]
+    TransactionSequenceMismatch { tx_hash: String },
+
     #[error("RPC still requested retry for transaction {0}")]
     TransactionRetryExhausted(String),
 

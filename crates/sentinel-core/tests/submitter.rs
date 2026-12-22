@@ -29,6 +29,7 @@ fn policy() -> SubmissionPolicy {
         send_timeout: Duration::from_secs(2),
         poll_timeout: Duration::from_secs(2),
         poll_interval: Duration::from_millis(5),
+        ..SubmissionPolicy::default()
     }
 }
 
@@ -182,5 +183,133 @@ async fn submitter_times_out_after_acceptance_and_repeated_misses() {
         SubmissionOutcome::TimedOut {
             tx_hash: HASH.into()
         }
+    );
+}
+
+#[tokio::test]
+async fn retry_budget_counts_additional_sends_without_polling_on_exhaustion() {
+    for retries in [0, 1, 3] {
+        let server = MockServer::start().await;
+        rpc(
+            "sendTransaction",
+            json!({"transaction": ENVELOPE}),
+            json!({"status":"TRY_AGAIN_LATER"}),
+        )
+        .expect(u64::from(retries) + 1)
+        .mount(&server)
+        .await;
+        let policy = SubmissionPolicy {
+            try_again_later_retries: Some(retries),
+            ..policy()
+        };
+        assert_eq!(
+            client(&server).submit(ENVELOPE, PASSPHRASE, policy).await,
+            Err(SentinelError::TransactionRetryExhausted(HASH.into()))
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            retries as usize + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn bad_sequence_after_transient_failure_returns_hash_for_caller_rebuild() {
+    let server = MockServer::start().await;
+    let params = json!({"transaction": ENVELOPE});
+    rpc(
+        "sendTransaction",
+        params.clone(),
+        json!({"status":"TRY_AGAIN_LATER"}),
+    )
+    .up_to_n_times(1)
+    .expect(1)
+    .mount(&server)
+    .await;
+    // TransactionResult: fee 100, txBAD_SEQ (-5), extension v0.
+    rpc(
+        "sendTransaction",
+        params,
+        json!({"status":"ERROR","errorResultXdr":"AAAAAAAAAGT////7AAAAAA=="}),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+    let policy = SubmissionPolicy {
+        try_again_later_retries: Some(3),
+        ..policy()
+    };
+    assert_eq!(
+        client(&server).submit(ENVELOPE, PASSPHRASE, policy).await,
+        Err(SentinelError::TransactionSequenceMismatch {
+            tx_hash: HASH.into()
+        })
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retry_override_uses_client_backoff_even_with_one_transport_attempt() {
+    let server = MockServer::start().await;
+    let delay = Duration::from_millis(20);
+    let client = SorobanRpcClient::new(server.uri()).with_retry_policy(RetryPolicy {
+        max_retries: 1,
+        base_delay: delay,
+        jitter: sentinel_core::adapters::soroban_rpc::Jitter::None,
+        ..RetryPolicy::default()
+    });
+    rpc(
+        "sendTransaction",
+        json!({"transaction": ENVELOPE}),
+        json!({"status":"TRY_AGAIN_LATER"}),
+    )
+    .expect(2)
+    .mount(&server)
+    .await;
+    let policy = SubmissionPolicy {
+        try_again_later_retries: Some(1),
+        ..policy()
+    };
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        client.submit(ENVELOPE, PASSPHRASE, policy).await,
+        Err(SentinelError::TransactionRetryExhausted(HASH.into()))
+    );
+    assert!(start.elapsed() >= delay);
+}
+
+#[tokio::test]
+async fn fee_bump_inner_bad_sequence_is_also_a_rebuild_signal() {
+    use stellar_xdr::curr::{
+        Hash, InnerTransactionResult, InnerTransactionResultExt, InnerTransactionResultPair,
+        InnerTransactionResultResult, Limits, TransactionResult, TransactionResultExt,
+        TransactionResultResult, WriteXdr,
+    };
+    let server = MockServer::start().await;
+    let result = TransactionResult {
+        fee_charged: 100,
+        result: TransactionResultResult::TxFeeBumpInnerFailed(InnerTransactionResultPair {
+            transaction_hash: Hash([1; 32]),
+            result: InnerTransactionResult {
+                fee_charged: 0,
+                result: InnerTransactionResultResult::TxBadSeq,
+                ext: InnerTransactionResultExt::V0,
+            },
+        }),
+        ext: TransactionResultExt::V0,
+    };
+    rpc(
+        "sendTransaction",
+        json!({"transaction":ENVELOPE}),
+        json!({"status":"ERROR","errorResultXdr":result.to_xdr_base64(Limits::none()).unwrap()}),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+    assert_eq!(
+        client(&server).submit(ENVELOPE, PASSPHRASE, policy()).await,
+        Err(SentinelError::TransactionSequenceMismatch {
+            tx_hash: HASH.into()
+        })
     );
 }

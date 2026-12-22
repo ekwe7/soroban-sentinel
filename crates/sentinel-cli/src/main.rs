@@ -96,6 +96,7 @@ async fn main() {
         Commands::Doctor(args) => commands::doctor::run_doctor(args).await,
         Commands::DryRun(args) => commands::run_dry_run(args).await,
         Commands::TraceRoute(args) => commands::trace_route::run_trace_route(args).await,
+        Commands::BenchmarkRpc(args) => commands::run_benchmark_rpc(args).await,
         Commands::Events(args) => commands::events::run_events(args).await,
         Commands::Watch(args) => {
             let mut args = *args;
