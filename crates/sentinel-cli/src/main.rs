@@ -73,6 +73,7 @@ async fn main() {
     let quiet = cli.quiet;
 
     let exit_code = match cli.command {
+        Commands::LedgerHistory(args) => commands::ledger_history::run_ledger_history(args).await,
         Commands::ExportOpenapi(args) => commands::run_export_openapi(args),
         Commands::HealthMatrix(args) => commands::run_health_matrix(args).await,
         Commands::TopConsumers(args) => commands::run_top_consumers(args).await,

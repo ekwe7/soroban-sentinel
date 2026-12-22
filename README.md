@@ -300,6 +300,22 @@ sentinel scan CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
   --sample-window 250
 ```
 
+### Inspect Ledger Close-Time History
+Fetch a bounded range of ledger headers and review close-time interval
+statistics, jitter, and protocol-version transitions:
+
+```bash
+sentinel ledger-history --start-ledger 500000 --limit 250 --format text
+sentinel ledger-history --start-ledger 500000 --limit 250 --format json
+sentinel ledger-history --start-ledger 500000 --limit 250 --format csv
+```
+
+The command requests headers in pages of up to 200 ledgers and accepts
+`--rpc-url` or `--network` to select an endpoint. It reports min, median, p95,
+and max close-time intervals alongside population-standard-deviation jitter.
+If the endpoint does not implement `getLedgers`, or the range has no usable
+close-time intervals, the command prints a diagnostic and exits non-zero.
+
 ### OpenTelemetry OTLP Export (`--otlp-endpoint`)
 Send distributed traces and metrics for scan execution, Soroban RPC calls, and
 XDR parsing to any OTLP-compatible collector:
