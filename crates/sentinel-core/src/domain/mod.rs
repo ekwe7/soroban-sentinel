@@ -36,6 +36,7 @@ pub mod storage_audit;
 pub mod ttl;
 pub mod upgrade;
 pub mod wasm_analysis;
+pub mod wasm_diff;
 pub mod wasm_graph;
 pub mod wasm_imports;
 
@@ -123,6 +124,9 @@ pub use upgrade::{
     ContractUpgradeEvent,
 };
 pub use wasm_analysis::{analyze_wasm_sections, WasmAnalysis, WasmSectionSizes};
+pub use wasm_diff::{
+    diff_wasm_modules, WasmChange, WasmDiffCategory, WasmDiffItem, WasmDiffReport,
+};
 pub use wasm_graph::{WasmDependencyGraph, WasmGraphError, WasmGraphNode, WasmRentLiability};
 pub use wasm_imports::{
     scan_wasm_imports, HostSubsystem, WasmEnvironmentProfile, WasmFunctionSignature, WasmImport,

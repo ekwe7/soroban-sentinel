@@ -54,6 +54,10 @@ pub enum SentinelError {
 
     #[error("WASM analysis error: {0}")]
     WasmAnalysisError(String),
+
+    #[error("Invalid WASM: {0}")]
+    InvalidWasm(String),
+
     #[error("Missing network config setting: {0}")]
     MissingNetworkConfig(String),
 

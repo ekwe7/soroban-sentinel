@@ -14,7 +14,7 @@ fn invalid(message: impl std::fmt::Display) -> SentinelError {
     SentinelError::SerializationError(format!("Invalid contract WASM spec: {message}"))
 }
 
-fn storage_type(name: &[u8]) -> bool {
+pub(crate) fn is_storage_type(name: &[u8]) -> bool {
     let name = String::from_utf8_lossy(name).to_ascii_lowercase();
     name.ends_with("datakey") || name.ends_with("storagekey") || name.ends_with("ledgerkey")
 }
@@ -49,7 +49,7 @@ pub fn storage_key_candidates(code: &ContractCodeEntry) -> SentinelResult<Vec<Sc
         let mut input = Limited::new(section.data(), safe_xdr_limits());
         for entry in ScSpecEntry::read_xdr_iter(&mut input) {
             match entry.map_err(invalid)? {
-                ScSpecEntry::UdtUnionV0(union) if storage_type(union.name.as_slice()) => {
+                ScSpecEntry::UdtUnionV0(union) if is_storage_type(union.name.as_slice()) => {
                     for case in union.cases.iter() {
                         if let ScSpecUdtUnionCaseV0::VoidV0(case) = case {
                             if let Some(name) = symbol(case.name.as_slice()) {
@@ -63,7 +63,7 @@ pub fn storage_key_candidates(code: &ContractCodeEntry) -> SentinelResult<Vec<Sc
                     }
                 }
                 ScSpecEntry::UdtEnumV0(enumeration)
-                    if storage_type(enumeration.name.as_slice()) =>
+                    if is_storage_type(enumeration.name.as_slice()) =>
                 {
                     keys.extend(enumeration.cases.iter().map(|case| ScVal::U32(case.value)));
                 }
