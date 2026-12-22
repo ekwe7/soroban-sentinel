@@ -19,6 +19,7 @@ pub mod keys;
 pub mod network;
 pub mod prune_plan;
 pub mod restore;
+pub mod completions;
 pub mod sac;
 pub mod scan;
 pub mod service;
@@ -53,6 +54,7 @@ pub use scan::{
     resolve_rpc_url, resolve_threshold_config, run_scan, EXIT_CRITICAL_OR_ARCHIVED,
     EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,
 };
+pub use completions::{run_completions, SUPPORTED_SHELLS, EXIT_INVALID_ARGS as EXIT_INVALID_SHELL};
 pub mod doctor;
 pub mod events;
 pub mod watch;
