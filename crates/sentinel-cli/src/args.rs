@@ -1044,6 +1044,14 @@ pub struct AuditKeysArgs {
     /// Maximum RPC retry attempts
     #[arg(long = "rpc-max-retries", value_name = "N")]
     pub rpc_max_retries: Option<u32>,
+
+    /// Check for storage keys shadowed across durability namespaces
+    #[arg(long = "check-shadowing")]
+    pub check_shadowing: bool,
+
+    /// Exit with a non-zero status when shadowed keys are detected
+    #[arg(long = "fail-on-collision")]
+    pub fail_on_collision: bool,
 }
 
 /// Command-line arguments for the `sentinel bump` command.
