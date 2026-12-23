@@ -216,6 +216,9 @@ pub struct EntryTrend {
     pub warning_projection: ThresholdProjection,
     /// Projected crossing of the critical threshold.
     pub critical_projection: ThresholdProjection,
+    /// Half-life decay analysis (available when --half-life is enabled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub half_life: Option<sentinel_core::domain::HalfLifeMetrics>,
 }
 
 /// Complete trend analysis report across all entries of a contract.
@@ -232,10 +235,28 @@ pub struct TrendReport {
     pub warning_threshold: u32,
     pub critical_threshold: u32,
     pub entries: Vec<EntryTrend>,
+    /// Detected anomalies across all entries (available when --detect-anomalies is enabled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anomalies: Option<Vec<EntryAnomalies>>,
+}
+
+/// Anomalies detected for a single storage entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntryAnomalies {
+    pub identifier: String,
+    pub detected_anomalies: Vec<sentinel_core::domain::TtlAnomaly>,
 }
 
 /// Entry point for `sentinel trend`.
 pub fn run_trend(args: TrendArgs) -> i32 {
+    // Validate z-threshold
+    if args.detect_anomalies {
+        if !args.z_threshold.is_finite() || args.z_threshold <= 0.0 {
+            eprintln!("Error: --z-threshold must be a positive finite number");
+            return EXIT_INVALID_ARGS;
+        }
+    }
+
     let thresholds = match resolve_threshold_config(args.warning_threshold, args.critical_threshold)
     {
         Ok(cfg) => cfg,
@@ -253,7 +274,7 @@ pub fn run_trend(args: TrendArgs) -> i32 {
         }
     };
 
-    let report = analyze_trend(&series, thresholds);
+    let report = analyze_trend(&series, thresholds, &args);
 
     if args.format == "json" {
         match render_trend_json(&report) {
@@ -264,7 +285,7 @@ pub fn run_trend(args: TrendArgs) -> i32 {
             }
         }
     } else {
-        println!("{}", render_trend_text(&report));
+        println!("{}", render_trend_text(&report, &args));
     }
 
     EXIT_OK
@@ -277,7 +298,7 @@ pub fn render_trend_json(report: &TrendReport) -> Result<String, String> {
 }
 
 /// Renders a `TrendReport` as an ergonomic ASCII table with bump notes and summary.
-pub fn render_trend_text(report: &TrendReport) -> String {
+pub fn render_trend_text(report: &TrendReport, args: &TrendArgs) -> String {
     let header_line = format!(
         "Contract: {} | Network: {} | Snapshots: {} (Ledgers {} -> {})",
         report.contract_id,
@@ -296,15 +317,25 @@ pub fn render_trend_text(report: &TrendReport) -> String {
 
     let mut table = Table::new();
     table.load_preset(ASCII_FULL);
-    table.set_header(vec![
+    
+    let mut headers = vec![
         "Entry",
         "Latest Rem.",
         "Slope (L/day)",
         "R^2",
         "Bumps",
-        "Warn Crossing (95% CI)",
-        "Critical Crossing (95% CI)",
-    ]);
+    ];
+    
+    if args.half_life {
+        headers.push("Half-Life (L)");
+        headers.push("Half-Life (d)");
+        headers.push("Churn Velocity");
+    }
+    
+    headers.push("Warn Crossing (95% CI)");
+    headers.push("Critical Crossing (95% CI)");
+    
+    table.set_header(headers);
 
     let mut bumped_entries = 0usize;
     let mut already_warn = 0usize;
@@ -343,18 +374,44 @@ pub fn render_trend_text(report: &TrendReport) -> String {
             Cell::new("0")
         };
 
-        let warn_cell = format_projection_cell(&entry.warning_projection, Color::Yellow);
-        let crit_cell = format_projection_cell(&entry.critical_projection, Color::Red);
-
-        table.add_row(vec![
+        let mut row = vec![
             Cell::new(&entry.identifier),
             Cell::new(format_with_commas(entry.latest_remaining_ledgers)),
             slope_cell,
             r2_cell,
             bump_cell,
-            warn_cell,
-            crit_cell,
-        ]);
+        ];
+
+        if args.half_life {
+            if let Some(ref hl) = entry.half_life {
+                row.push(Cell::new(
+                    hl.half_life_ledgers
+                        .map(|v| format_with_commas(format!("{:.1}", v)))
+                        .unwrap_or_else(|| "N/A".to_string()),
+                ));
+                row.push(Cell::new(
+                    hl.half_life_days
+                        .map(|v| format!("{:.2}", v))
+                        .unwrap_or_else(|| "N/A".to_string()),
+                ));
+                row.push(Cell::new(
+                    hl.churn_velocity
+                        .map(|v| format_signed_decimal(v))
+                        .unwrap_or_else(|| "N/A".to_string()),
+                ));
+            } else {
+                row.push(Cell::new("N/A"));
+                row.push(Cell::new("N/A"));
+                row.push(Cell::new("N/A"));
+            }
+        }
+
+        let warn_cell = format_projection_cell(&entry.warning_projection, Color::Yellow);
+        let crit_cell = format_projection_cell(&entry.critical_projection, Color::Red);
+        row.push(warn_cell);
+        row.push(crit_cell);
+
+        table.add_row(row);
     }
 
     let mut sections = vec![header_line, window_line, table.to_string()];
@@ -389,6 +446,26 @@ pub fn render_trend_text(report: &TrendReport) -> String {
             "Note: * indicates slope carried forward from the latest pre-bump segment because a bump occurred on the most recent snapshot."
                 .to_string(),
         );
+    }
+
+    // Anomaly summary
+    if let Some(ref anomalies) = report.anomalies {
+        if !anomalies.is_empty() {
+            let total_anomalies: usize = anomalies.iter().map(|a| a.detected_anomalies.len()).sum();
+            sections.push(format!("\nAnomalies Detected: {} entries with {} total anomalies", anomalies.len(), total_anomalies));
+            for entry_anom in anomalies {
+                sections.push(format!("  - {}: {} anomalies", entry_anom.identifier, entry_anom.detected_anomalies.len()));
+                for anom in &entry_anom.detected_anomalies {
+                    sections.push(format!(
+                        "      Ledger {}: {:?}, z-score={:.2}, value={}",
+                        format_with_commas(anom.ledger),
+                        anom.kind,
+                        anom.z_score,
+                        format_with_commas(anom.observed_value)
+                    ));
+                }
+            }
+        }
     }
 
     let summary_line = format!(
@@ -461,7 +538,7 @@ struct OlsFit {
 }
 
 /// Runs linear regression, bump detection, and threshold-crossing projection across an ordered series.
-pub fn analyze_trend(series: &IngestedSeries, thresholds: ThresholdConfig) -> TrendReport {
+pub fn analyze_trend(series: &IngestedSeries, thresholds: ThresholdConfig, args: &TrendArgs) -> TrendReport {
     let mut by_entry: BTreeMap<String, Vec<EntryObservation>> = BTreeMap::new();
     for snap in &series.snapshots {
         for entry in &snap.entries {
@@ -478,9 +555,51 @@ pub fn analyze_trend(series: &IngestedSeries, thresholds: ThresholdConfig) -> Tr
         }
     }
 
+    // Determine average ledger velocity for half-life calculation
+    let avg_ledger_velocity = if series.snapshots.len() >= 2 {
+        let total_ledgers = (series.snapshots.last().unwrap().latest_ledger as i64
+            - series.snapshots.first().unwrap().latest_ledger as i64) as f64;
+        let total_time = (series.snapshots.last().unwrap().timestamp_secs
+            - series.snapshots.first().unwrap().timestamp_secs) as f64;
+        if total_time > 0.0 && total_ledgers > 0.0 {
+            total_time / total_ledgers
+        } else {
+            5.0 // fallback
+        }
+    } else {
+        5.0
+    };
+
+    // Anomaly detection across all entries (before moving by_entry)
+    let anomalies = if args.detect_anomalies {
+        let mut all_anomalies = Vec::new();
+        for (identifier, observations) in by_entry.iter() {
+            let ledgers: Vec<u32> = observations.iter().map(|o| o.ledger).collect();
+            let remaining: Vec<i64> = observations.iter().map(|o| o.remaining_ledgers).collect();
+            
+            let detected = sentinel_core::domain::detect_ttl_anomalies(
+                &ledgers,
+                &remaining,
+                args.z_threshold,
+            );
+            
+            if !detected.is_empty() {
+                all_anomalies.push(EntryAnomalies {
+                    identifier: identifier.clone(),
+                    detected_anomalies: detected,
+                });
+            }
+        }
+        Some(all_anomalies)
+    } else {
+        None
+    };
+
     let entries = by_entry
         .into_iter()
-        .map(|(identifier, observations)| analyze_entry(identifier, &observations, thresholds))
+        .map(|(identifier, observations)| {
+            analyze_entry(identifier, &observations, thresholds, args, avg_ledger_velocity)
+        })
         .collect();
 
     let first = series.snapshots.first().expect("series has >= 2 snapshots");
@@ -498,6 +617,7 @@ pub fn analyze_trend(series: &IngestedSeries, thresholds: ThresholdConfig) -> Tr
         warning_threshold: thresholds.warning_ledgers,
         critical_threshold: thresholds.critical_ledgers,
         entries,
+        anomalies,
     }
 }
 
@@ -506,6 +626,8 @@ fn analyze_entry(
     identifier: String,
     observations: &[EntryObservation],
     thresholds: ThresholdConfig,
+    args: &TrendArgs,
+    ledger_velocity_seconds: f64,
 ) -> EntryTrend {
     let first = observations[0];
     let latest = observations[observations.len() - 1];
@@ -548,6 +670,65 @@ fn analyze_entry(
             .find_map(|seg| if seg.len() >= 2 { fit_ols(seg) } else { None });
         (pre_fit, pre_fit.is_some())
     };
+
+    let regression_observations = fit.map(|f| f.n).unwrap_or(latest_segment.len());
+    let slope_ledgers_per_day = fit.map(|f| round_4(f.slope));
+    let slope_ledgers_per_second = fit.map(|f| round_6(f.slope / SECONDS_PER_DAY));
+    let intercept_ledgers = fit.map(|f| {
+        if slope_carried_from_pre_bump {
+            round_2(latest.remaining_ledgers as f64)
+        } else {
+            round_2(f.intercept)
+        }
+    });
+    let r_squared = fit.map(|f| round_6(f.r_squared));
+
+    let warning_projection = project_threshold(
+        thresholds.warning_ledgers,
+        latest,
+        fit,
+        slope_carried_from_pre_bump,
+    );
+    let critical_projection = project_threshold(
+        thresholds.critical_ledgers,
+        latest,
+        fit,
+        slope_carried_from_pre_bump,
+    );
+
+    // Half-life calculation (if enabled)
+    let half_life = if args.half_life {
+        let timestamps: Vec<i64> = observations.iter().map(|o| o.timestamp_secs).collect();
+        let remaining: Vec<i64> = observations.iter().map(|o| o.remaining_ledgers).collect();
+        Some(sentinel_core::domain::calculate_half_life(
+            &timestamps,
+            &remaining,
+            ledger_velocity_seconds,
+        ))
+    } else {
+        None
+    };
+
+    EntryTrend {
+        identifier,
+        total_observations: observations.len(),
+        regression_observations,
+        latest_live_until_ledger: latest.live_until_ledger,
+        latest_remaining_ledgers: latest.remaining_ledgers,
+        latest_size_bytes: latest.size_bytes,
+        size_bytes_delta,
+        slope_ledgers_per_day,
+        slope_ledgers_per_second,
+        intercept_ledgers,
+        r_squared,
+        bump_count: bumps.len(),
+        bumps,
+        slope_carried_from_pre_bump,
+        warning_projection,
+        critical_projection,
+        half_life,
+    }
+}
 
     let regression_observations = fit.map(|f| f.n).unwrap_or(latest_segment.len());
     let slope_ledgers_per_day = fit.map(|f| round_4(f.slope));
