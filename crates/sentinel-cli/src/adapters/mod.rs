@@ -3,6 +3,7 @@
 pub mod alert_mattermost;
 pub mod alert_teams;
 pub mod alert_telegram;
+pub mod disk_cache;
 
 pub use alert_mattermost::{
     MattermostAlertDispatcher, MattermostAttachment, MattermostError, MattermostField,

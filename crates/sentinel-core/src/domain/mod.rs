@@ -142,3 +142,10 @@ pub use multisig::{
     MultisigError, MultisigVerificationResult, SignerEntry,
 };
 pub mod events;
+pub mod contract_refs;
+pub use contract_refs::{extract_contract_references, extract_contract_references_filtered, ContractReference};
+pub mod half_life;
+pub use half_life::{calculate_half_life, HalfLifeMetrics};
+pub mod anomaly;
+pub use anomaly::{detect_ttl_anomalies, AnomalyKind, TtlAnomaly};
+pub use contract_refs::{extract_contract_references, extract_contract_references_filtered, ContractReference};

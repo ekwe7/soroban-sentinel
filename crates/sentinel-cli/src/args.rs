@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use sentinel_core::domain::DEFAULT_SAMPLE_WINDOW_LEDGERS;
+use std::path::PathBuf;
 
 /// Autonomous storage TTL monitoring and expiry-risk detection for Soroban smart contracts.
 #[derive(Parser, Debug)]
@@ -735,6 +736,18 @@ pub struct ScanOptions {
     /// Target maintenance horizon in days used by recommendations.
     #[arg(long, default_value_t = 30, value_name = "DAYS")]
     pub target_days: u32,
+
+    /// Enable persistent disk caching of RPC responses (requires --cache-dir).
+    #[arg(long = "cache-dir", value_name = "PATH")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Maximum age of cached RPC data in seconds (default: 3600).
+    #[arg(long = "cache-ttl", default_value_t = 3600, value_name = "SECS")]
+    pub cache_ttl: u64,
+
+    /// Disable all caching for this invocation (overrides --cache-dir).
+    #[arg(long = "no-cache")]
+    pub no_cache: bool,
 }
 
 /// Command-line arguments for `sentinel prune-plan`.
@@ -1188,6 +1201,18 @@ pub struct TrendArgs {
     /// Output format: "text" (ASCII table) or "json"
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+
+    /// Enable half-life decay and churn velocity analysis
+    #[arg(long = "half-life")]
+    pub half_life: bool,
+
+    /// Enable z-score anomaly detection for unusual TTL changes
+    #[arg(long = "detect-anomalies")]
+    pub detect_anomalies: bool,
+
+    /// Z-score threshold for anomaly detection (must be > 0.0)
+    #[arg(long = "z-threshold", default_value_t = 2.5, value_name = "THRESHOLD")]
+    pub z_threshold: f64,
 }
 
 #[cfg(test)]
