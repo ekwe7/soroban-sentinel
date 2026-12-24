@@ -702,3 +702,66 @@ fn trend_rejects_invalid_inputs() {
         .code(10)
         .stderr(predicate::str::contains("invalid JSON scan report"));
 }
+
+#[test]
+fn acceleration_compares_consecutive_rates_and_resets_at_bumps() {
+    let dir = TempDir::new("acceleration");
+    for (ledger, remaining) in [(100, 900), (200, 800), (300, 600), (400, 2000)] {
+        let point = |name, ttl: u32| {
+            entry_json(
+                name,
+                "persistent_data",
+                "persistent",
+                128,
+                if name == "fast" { 0 } else { ledger + ttl },
+                i64::from(ttl),
+                "ok",
+            )
+        };
+        dir.write_json(
+            &format!("{ledger}.json"),
+            &scan_report(
+                CONTRACT_A,
+                "testnet",
+                ledger,
+                None,
+                vec![point("fast", remaining), point("steady", 1000 - ledger)],
+            ),
+        );
+    }
+    let run = |format: &str| {
+        Command::cargo_bin("sentinel")
+            .unwrap()
+            .args([
+                "trend",
+                "--input-dir",
+                dir.path().to_str().unwrap(),
+                "--detect-acceleration",
+                "--format",
+                format,
+            ])
+            .assert()
+            .success()
+    };
+    let output = run("json");
+    let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let windows = &report["acceleration"];
+    assert_eq!(windows[0]["has_accelerated_decay"], false);
+    assert_eq!(windows[1]["has_accelerated_decay"], true);
+    assert_eq!(
+        windows[1]["max_acceleration_ledgers_per_second_squared"],
+        0.0004
+    );
+    let rows = &windows[1]["entries"];
+    assert_eq!(rows[0]["status"], "accelerated");
+    assert_eq!(rows[0]["burn_ledgers_per_second"], 0.4);
+    assert_eq!(rows[0]["acceleration_ledgers_per_second_squared"], 0.0004);
+    assert_eq!(rows[1]["status"], "steady");
+    assert_eq!(rows[1]["acceleration_ledgers_per_second_squared"], 0.0);
+    assert_eq!(windows[2]["entries"][0]["status"], "extended");
+    assert!(windows[2]["entries"][0]["acceleration_ledgers_per_second_squared"].is_null());
+    assert_eq!(report["entries"][0]["slope_carried_from_pre_bump"], true);
+    run("text")
+        .stdout(predicate::str::contains("fast: Accelerated"))
+        .stdout(predicate::str::contains("steady: Steady"));
+}

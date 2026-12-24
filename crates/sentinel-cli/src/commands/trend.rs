@@ -16,6 +16,10 @@ use comfy_table::{Cell, Color, Table};
 use sentinel_core::domain::compare::MAX_BASELINE_FILE_BYTES;
 use sentinel_core::domain::ttl::{SECONDS_PER_DAY, TARGET_LEDGER_CLOSE_SECONDS};
 use sentinel_core::domain::ThresholdConfig;
+use sentinel_core::{
+    DecayClassification, Durability, EntryType, RiskLevel, StorageAccelerationTracker,
+    StorageEntryReport, TTLReport,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::args::TrendArgs;
@@ -232,6 +236,108 @@ pub struct TrendReport {
     pub warning_threshold: u32,
     pub critical_threshold: u32,
     pub entries: Vec<EntryTrend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceleration: Option<Vec<BurnWindow>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BurnWindow {
+    baseline_ledger: u32,
+    current_ledger: u32,
+    has_accelerated_decay: bool,
+    max_acceleration_ledgers_per_second_squared: Option<f64>,
+    entries: Vec<BurnRate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct BurnRate {
+    identifier: String,
+    status: DecayClassification,
+    burn_ledgers_per_second: Option<f64>,
+    acceleration_ledgers_per_second_squared: Option<f64>,
+}
+
+// The tracker uses only identifiers, sizes and TTL observations from trend's
+// compact snapshots. Other scan metadata does not participate in comparison.
+fn as_scan(snapshot: &IngestedSnapshot) -> TTLReport {
+    TTLReport {
+        contract_id: snapshot.contract_id.clone(),
+        network: snapshot.network.to_ascii_lowercase(),
+        latest_ledger: snapshot.latest_ledger,
+        ledger_velocity_seconds: snapshot.ledger_velocity_seconds,
+        entries: snapshot
+            .entries
+            .iter()
+            .map(|entry| {
+                StorageEntryReport::new(
+                    &entry.identifier,
+                    EntryType::PersistentData,
+                    Durability::Persistent,
+                    entry.size_bytes,
+                    entry.live_until_ledger,
+                    entry.remaining_ledgers,
+                    0.0,
+                    0.0,
+                    RiskLevel::Ok,
+                )
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn burn_windows(series: &IngestedSeries) -> Result<Vec<BurnWindow>, String> {
+    let tracker = StorageAccelerationTracker::default();
+    let mut scans = series.snapshots.iter().map(as_scan);
+    let mut baseline = scans.next().ok_or("missing baseline")?;
+    let mut previous = BTreeMap::new();
+    let mut windows = Vec::new();
+    for current in scans {
+        let comparison = tracker
+            .compare(&baseline, &current)
+            .map_err(|e| e.to_string())?;
+        let mut window = BurnWindow {
+            baseline_ledger: comparison.baseline_ledger,
+            current_ledger: comparison.current_ledger,
+            has_accelerated_decay: comparison.has_accelerated_decay(),
+            max_acceleration_ledgers_per_second_squared: None,
+            entries: Vec::new(),
+        };
+        let mut next = BTreeMap::new();
+        for entry in comparison.entries {
+            // Compare velocities at interval midpoints. A bump or missing key
+            // interrupts the series, so never differentiate across that gap.
+            // Compact snapshots may omit live_until_ledger. A positive TTL
+            // jump still breaks the slope, just as in is_discontinuous_bump.
+            let status = if entry.remaining_ledgers_delta > 0 {
+                DecayClassification::Extended
+            } else {
+                entry.decay
+            };
+            let rate = (status != DecayClassification::Extended).then_some(-entry.decay_velocity);
+            let acceleration = rate.and_then(|burn| {
+                next.insert(entry.identifier.clone(), (burn, comparison.elapsed_seconds));
+                previous.get(&entry.identifier).map(|&(prior, seconds)| {
+                    (burn - prior) * 2.0 / (seconds + comparison.elapsed_seconds)
+                })
+            });
+            window.entries.push(BurnRate {
+                identifier: entry.identifier,
+                status,
+                burn_ledgers_per_second: rate,
+                acceleration_ledgers_per_second_squared: acceleration,
+            });
+        }
+        window.max_acceleration_ledgers_per_second_squared = window
+            .entries
+            .iter()
+            .filter_map(|entry| entry.acceleration_ledgers_per_second_squared)
+            .reduce(f64::max);
+        windows.push(window);
+        baseline = current;
+        previous = next;
+    }
+    Ok(windows)
 }
 
 /// Entry point for `sentinel trend`.
@@ -253,7 +359,16 @@ pub fn run_trend(args: TrendArgs) -> i32 {
         }
     };
 
-    let report = analyze_trend(&series, thresholds);
+    let mut report = analyze_trend(&series, thresholds);
+    if args.detect_acceleration {
+        match burn_windows(&series) {
+            Ok(windows) => report.acceleration = Some(windows),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    }
 
     if args.format == "json" {
         match render_trend_json(&report) {
@@ -399,6 +514,29 @@ pub fn render_trend_text(report: &TrendReport) -> String {
         already_critical
     );
     sections.push(summary_line);
+    if let Some(windows) = &report.acceleration {
+        sections.push("Rent burn acceleration (ledgers/s, ledgers/s²)".into());
+        let display =
+            |value: Option<f64>| value.map_or_else(|| "N/A".into(), |v| format!("{v:.6e}"));
+        for window in windows {
+            sections.push(format!(
+                "{} -> {}: accelerated decay = {}, max acceleration {}",
+                window.baseline_ledger,
+                window.current_ledger,
+                window.has_accelerated_decay,
+                display(window.max_acceleration_ledgers_per_second_squared)
+            ));
+            for entry in &window.entries {
+                sections.push(format!(
+                    "  {}: {:?}, burn {}, acceleration {}",
+                    entry.identifier,
+                    entry.status,
+                    display(entry.burn_ledgers_per_second),
+                    display(entry.acceleration_ledgers_per_second_squared)
+                ));
+            }
+        }
+    }
 
     sections.join("\n")
 }
@@ -497,6 +635,7 @@ pub fn analyze_trend(series: &IngestedSeries, thresholds: ThresholdConfig) -> Tr
         timestamp_source: series.timestamp_source,
         warning_threshold: thresholds.warning_ledgers,
         critical_threshold: thresholds.critical_ledgers,
+        acceleration: None,
         entries,
     }
 }

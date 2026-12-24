@@ -53,6 +53,9 @@ pub enum Commands {
     /// Compare the cost of extending contract storage TTL across duration tiers
     CostMatrix(CostMatrixArgs),
 
+    /// Project fleet extension costs and optionally model expired entry recovery
+    Budget(BudgetArgs),
+
     /// Bundle contract and persistent-key TTL extensions into simulated transactions
     Bundle(BundleArgs),
 
@@ -310,6 +313,9 @@ pub struct DoctorArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct EstimateGasArgs {
+    /// Base64 XDR ScVec of constructor arguments (excludes WASM payload)
+    #[arg(long, value_name = "BASE64_XDR")]
+    pub constructor_args: Option<String>,
     #[arg(value_name = "CONTRACT_ID")]
     pub contract_id: String,
     #[arg(long = "extend-by", value_name = "LEDGERS")]
@@ -801,9 +807,51 @@ pub struct PrunePlanArgs {
     pub critical_threshold: Option<u32>,
 }
 
+/// Fleet budget and recovery planning inputs.
+#[derive(Args, Debug)]
+pub struct BudgetArgs {
+    /// TOML fleet manifest, as used by scan
+    #[arg(long, conflicts_with_all = ["contracts", "key", "network"])]
+    pub manifest: Option<std::path::PathBuf>,
+    /// Contract to scan (repeat for a fleet)
+    #[arg(
+        long = "contract",
+        required_unless_present = "manifest",
+        value_name = "CONTRACT_ID"
+    )]
+    pub contracts: Vec<String>,
+    #[arg(long)]
+    pub key: Vec<String>,
+    #[arg(long, default_value = "testnet")]
+    pub network: String,
+    #[arg(long, env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Extension horizon in days
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+    pub days: u32,
+    /// Include modeled arrears and restoration rent for observed expired entries
+    #[arg(long)]
+    pub include_debt: bool,
+    #[arg(long, default_value_t = 1000)]
+    pub rent_rate_per_kib: u64,
+    #[arg(long, default_value = "1215")]
+    pub persistent_rent_denominator: std::num::NonZeroU32,
+    #[arg(long, default_value_t = 100)]
+    pub transaction_fee: u64,
+    #[arg(long, default_value_t = 100)]
+    pub write_fee_per_entry: u64,
+    #[arg(long, default_value = "120960")]
+    pub min_persistent_ttl: std::num::NonZeroU32,
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
+}
+
 /// Command-line arguments for the cost-matrix command.
 #[derive(Args, Debug)]
 pub struct CostMatrixArgs {
+    /// Compare annual Persistent and Temporary rent for equivalent storage
+    #[arg(long)]
+    pub include_migration: bool,
     #[arg(value_name = "CONTRACT_ID")]
     pub contract_id: String,
 
@@ -1169,6 +1217,9 @@ pub struct InstallServiceArgs {
 /// Command-line arguments for `sentinel trend`.
 #[derive(Args, Debug, Clone)]
 pub struct TrendArgs {
+    /// Compare rent burn between consecutive snapshots
+    #[arg(long)]
+    pub detect_acceleration: bool,
     /// Directory containing historical JSON scan reports
     #[arg(long = "input-dir", value_name = "DIR")]
     pub input_dir: std::path::PathBuf,

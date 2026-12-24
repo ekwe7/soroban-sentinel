@@ -48,6 +48,39 @@ async fn estimate_gas_reports_json_and_table_using_mock_testnet_footprint() {
         .mount(&server)
         .await;
 
+    let values = stellar_xdr::curr::ScVec::try_from(vec![ScVal::U32(7), ScVal::I64(42)]).unwrap();
+    let encoded = values.to_xdr_base64(Limits::none()).unwrap();
+    // 128 instance bytes, two 32-byte map headers and three copies of the encoded values.
+    let expected = 128 + 2 * 32 + 3 * (8 + 12);
+    for format in ["json", "text"] {
+        let result = Command::cargo_bin("sentinel")
+            .unwrap()
+            .args([
+                "estimate-gas",
+                &contract,
+                "--extend-by",
+                "5000",
+                "--rpc-url",
+                &server.uri(),
+                "--constructor-args",
+                &encoded,
+                "--format",
+                format,
+            ])
+            .assert()
+            .success();
+        if format == "json" {
+            let report: serde_json::Value =
+                serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(report["constructor_footprint_bytes"], expected);
+            assert!(report["estimated_cpu_instructions"].is_number());
+        } else {
+            result.stdout(predicate::str::contains(format!(
+                "Constructor footprint: {expected} bytes"
+            )));
+        }
+    }
+
     let mut json_cmd = Command::cargo_bin("sentinel").unwrap();
     let json_output = json_cmd
         .args([
@@ -69,6 +102,7 @@ async fn estimate_gas_reports_json_and_table_using_mock_testnet_footprint() {
         String::from_utf8_lossy(&json_output.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert!(json.get("constructor_footprint_bytes").is_none());
     let key = LedgerKey::from_xdr_base64(&key_xdr, Limits::none()).unwrap();
     let data = LedgerEntryData::from_xdr_base64(&entry_xdr, Limits::none()).unwrap();
     let key_bytes = key.to_xdr(Limits::none()).unwrap().len() as u64;
@@ -162,5 +196,26 @@ async fn estimate_gas_reports_the_requested_fee_percentile_or_falls_back() {
             String::from_utf8_lossy(&output.stderr).contains("getFeeStats is unavailable"),
             !stats_available
         );
+    }
+}
+
+#[test]
+fn malformed_constructor_fails_before_rpc() {
+    for value in ["!!!", "AQID", "AAAAAQ=="] {
+        Command::cargo_bin("sentinel")
+            .unwrap()
+            .args([
+                "estimate-gas",
+                &stellar_strkey::Contract([12; 32]).to_string(),
+                "--extend-by",
+                "100",
+                "--constructor-args",
+                value,
+                "--rpc-url",
+                "http://127.0.0.1:1",
+            ])
+            .assert()
+            .code(10)
+            .stderr(predicate::str::contains("--constructor-args"));
     }
 }
