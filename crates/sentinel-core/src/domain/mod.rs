@@ -38,6 +38,7 @@ pub mod upgrade;
 pub mod wasm_analysis;
 pub mod wasm_graph;
 pub mod wasm_imports;
+pub mod wasm_memory;
 
 pub use acceleration::{
     AcceleratedDecayWarning, AccelerationError, AccelerationReport, DecayClassification,
@@ -127,6 +128,10 @@ pub use wasm_graph::{WasmDependencyGraph, WasmGraphError, WasmGraphNode, WasmRen
 pub use wasm_imports::{
     scan_wasm_imports, HostSubsystem, WasmEnvironmentProfile, WasmFunctionSignature, WasmImport,
     WasmImportKind, WasmValueType,
+};
+pub use wasm_memory::{
+    analyze_wasm_memory_limits, WasmMemoryConfig, WasmMemoryDeclaration, WasmMemoryReport,
+    WasmTableDeclaration, WASM_PAGE_SIZE_BYTES,
 };
 
 pub mod grace_period;
