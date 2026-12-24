@@ -2,12 +2,18 @@
 //!
 //! This module is compiled only when the `tui` Cargo feature is enabled.
 
+use std::collections::HashMap;
+
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, Tabs, Wrap};
 use ratatui::Frame;
-use sentinel_core::{RiskLevel, StorageEntryReport, TTLReport, ThresholdConfig};
+use sentinel_core::{
+    calculate_extend_to, safe_xdr_limits, shell_quote, summarize_scval, Durability, LedgerKey,
+    RiskLevel, StorageEntryReport, TTLReport, ThresholdConfig,
+};
+use stellar_xdr::curr::ReadXdr;
 
 /// Column used to order the entry table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +92,8 @@ pub struct App<'a> {
     pub thresholds: ThresholdConfig,
     /// Network label for the title bar.
     pub network: &'a str,
+    /// RPC endpoint used by the scan, included in remediation commands.
+    pub rpc_url: &'a str,
     /// Index of the selected entry.
     pub selected: usize,
     /// First visible row in the table.
@@ -98,21 +106,39 @@ pub struct App<'a> {
     pub sort_column: SortColumn,
     /// When true, the active column is sorted descending.
     pub sort_descending: bool,
+    /// Whether the selected entry detail modal is open.
+    pub show_detail_modal: bool,
+    raw_key_xdrs: HashMap<String, String>,
 }
 
 impl<'a> App<'a> {
     /// Creates a new dashboard state with the first row selected.
-    pub fn new(report: TTLReport, thresholds: ThresholdConfig, network: &'a str) -> Self {
+    pub fn new(
+        report: TTLReport,
+        thresholds: ThresholdConfig,
+        network: &'a str,
+        rpc_url: &'a str,
+        raw_key_xdrs: Vec<String>,
+    ) -> Self {
+        let raw_key_xdrs = report
+            .entries
+            .iter()
+            .zip(raw_key_xdrs)
+            .map(|(entry, key_xdr)| (entry.key_identifier.clone(), key_xdr))
+            .collect();
         let mut app = Self {
             report,
             thresholds,
             network,
+            rpc_url,
+            raw_key_xdrs,
             selected: 0,
             table_offset: 0,
             viewport_height: 1,
             panel: Panel::Entries,
             sort_column: SortColumn::RemainingLedgers,
             sort_descending: false,
+            show_detail_modal: false,
         };
         app.apply_sort();
         app
@@ -152,6 +178,16 @@ impl<'a> App<'a> {
     /// Toggles focus between the table and detail panels.
     pub fn toggle_panel(&mut self) {
         self.panel = self.panel.next();
+    }
+
+    /// Opens or closes the selected-entry modal; opening is a no-op on an empty table.
+    pub fn toggle_detail_modal(&mut self) {
+        if self.show_detail_modal {
+            self.show_detail_modal = false;
+            self.panel = Panel::Entries;
+        } else if !self.report.entries.is_empty() {
+            self.show_detail_modal = true;
+        }
     }
 
     /// Sorts by the next column, keeping the table immediately up to date.
@@ -267,6 +303,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
     render_table(frame, middle[0], app);
     render_detail(frame, middle[1], app);
     render_footer(frame, vertical[2], app);
+    if app.show_detail_modal {
+        render_detail_modal(frame, area, app);
+    }
 }
 
 fn render_tabs(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App<'_>) {
@@ -459,6 +498,143 @@ fn render_detail(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App<'
     frame.render_widget(Paragraph::new(details).wrap(Wrap { trim: true }), chunks[1]);
 }
 
+fn render_detail_modal(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App<'_>) {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(12),
+            Constraint::Percentage(76),
+            Constraint::Percentage(12),
+        ])
+        .split(area);
+    let horizontal = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(8),
+            Constraint::Percentage(84),
+            Constraint::Percentage(8),
+        ])
+        .split(vertical[1]);
+    let popup = horizontal[1];
+    frame.render_widget(Clear, popup);
+
+    let Some(entry) = selected_entry(app) else {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" Entry Details ");
+        frame.render_widget(
+            Paragraph::new("No storage entry is selected").block(block),
+            popup,
+        );
+        return;
+    };
+
+    let raw_key_xdr = app
+        .raw_key_xdrs
+        .get(&entry.key_identifier)
+        .cloned()
+        .unwrap_or_else(|| "Unavailable: raw ledger key was not retained".to_string());
+    let decoded_key = decode_ledger_key(&raw_key_xdr);
+    let command = extend_command(app, entry)
+        .unwrap_or_else(|| "No extend command is available for this entry durability.".to_string());
+    let lines = vec![
+        detail_line("Key label: ", entry.key_identifier.clone()),
+        detail_line("Raw XDR key: ", raw_key_xdr),
+        detail_line("Decoded ScVal: ", decoded_key),
+        detail_line("Durability: ", entry.durability.to_string()),
+        detail_line("Byte size: ", format!("{} bytes", entry.byte_size)),
+        detail_line(
+            "TTL: ",
+            format!(
+                "live until ledger {}; {} ledgers remaining",
+                entry.live_until_ledger, entry.remaining_ledgers
+            ),
+        ),
+        detail_line("Estimated expiry (UTC): ", estimated_expiry(entry)),
+        detail_line("Extend command (+30 days): ", command),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Entry Details — Enter/Esc to close ");
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        popup,
+    );
+}
+
+fn detail_line(label: &'static str, value: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(label.to_string(), Style::default().fg(Color::Yellow)),
+        Span::raw(value),
+    ])
+}
+
+fn decode_ledger_key(raw_key_xdr: &str) -> String {
+    let key = match LedgerKey::from_xdr_base64(raw_key_xdr, safe_xdr_limits()) {
+        Ok(key) => key,
+        Err(error) => return format!("Unavailable: {error}"),
+    };
+    match key {
+        LedgerKey::ContractData(contract_data) => summarize_scval(&contract_data.key),
+        LedgerKey::ContractCode(code) => {
+            format!(
+                "ContractCode({})",
+                sentinel_core::format_contract_code_hash(&code.hash.0)
+            )
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+fn estimated_expiry(entry: &StorageEntryReport) -> String {
+    if entry.remaining_ledgers <= 0 {
+        return "Expired or unavailable".to_string();
+    }
+    if !entry.estimated_remaining_seconds.is_finite() || entry.estimated_remaining_seconds < 0.0 {
+        return "Unavailable (invalid remaining-time estimate)".to_string();
+    }
+    let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(now) => now.as_secs().min(i64::MAX as u64) as i64,
+        Err(error) => return format!("Unavailable ({error})"),
+    };
+    let remaining = entry.estimated_remaining_seconds.ceil() as i64;
+    crate::commands::trend::format_timestamp_utc(now.saturating_add(remaining))
+}
+
+fn extend_command(app: &App<'_>, entry: &StorageEntryReport) -> Option<String> {
+    if entry.durability == Durability::Temporary {
+        return None;
+    }
+    let (_, ledgers_to_extend, _) = calculate_extend_to(
+        app.report.latest_ledger,
+        30,
+        app.report.ledger_velocity_seconds,
+        None,
+    );
+    let contract_id = shell_quote(&app.report.contract_id);
+    let rpc_url = shell_quote(app.rpc_url);
+    let network = shell_quote(app.network);
+    let key_option = match entry.durability {
+        Durability::Persistent => {
+            if let Some(key) = entry.key_identifier.strip_prefix("persistent:") {
+                format!(" --key {}", shell_quote(key))
+            } else if let Some(key) = entry.key_identifier.strip_prefix("persistent_xdr:") {
+                format!(" --key-xdr {}", shell_quote(key))
+            } else {
+                return None;
+            }
+        }
+        Durability::Instance | Durability::Code => String::new(),
+        Durability::Temporary => return None,
+    };
+    Some(format!(
+        "stellar contract extend --id {contract_id}{key_option} --durability persistent --ledgers-to-extend {ledgers_to_extend} --rpc-url {rpc_url} --network {network}"
+    ))
+}
+
 fn render_footer(frame: &mut Frame<'_>, area: ratatui::layout::Rect, app: &App<'_>) {
     let panel_hint = match app.panel {
         Panel::Entries => "Up/Down: select  PgUp/PgDn: page",
@@ -535,7 +711,13 @@ mod tests {
     fn navigation_clamps_and_scrolls() {
         let mut report = report(10);
         report.entries.reverse();
-        let mut app = App::new(report, thresholds(), "testnet");
+        let mut app = App::new(
+            report,
+            thresholds(),
+            "testnet",
+            "https://soroban-testnet.stellar.org",
+            Vec::new(),
+        );
         app.viewport_height = 3;
 
         assert_eq!(
@@ -562,7 +744,13 @@ mod tests {
 
     #[test]
     fn toggle_panel_cycles() {
-        let app = App::new(report(1), thresholds(), "testnet");
+        let app = App::new(
+            report(1),
+            thresholds(),
+            "testnet",
+            "https://soroban-testnet.stellar.org",
+            Vec::new(),
+        );
         assert_eq!(app.panel, Panel::Entries);
         let mut app = app;
         app.toggle_panel();
@@ -584,7 +772,13 @@ mod tests {
         report.entries[1].remaining_ledgers = 10;
         report.entries[2].remaining_ledgers = 20;
 
-        let mut app = App::new(report, thresholds(), "testnet");
+        let mut app = App::new(
+            report,
+            thresholds(),
+            "testnet",
+            "https://soroban-testnet.stellar.org",
+            Vec::new(),
+        );
         assert_eq!(
             selected_entry(&app).unwrap().key_identifier,
             "persistent:KEY1"

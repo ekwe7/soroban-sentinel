@@ -598,7 +598,9 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
         request = request.with_ledger_seconds(Some(ledger_seconds));
     }
 
-    let (report, network_reader, rpc_url) = if let Some(snapshot_path) = args.snapshot.as_deref() {
+    let (report, raw_key_xdrs, network_reader, rpc_url) = if let Some(snapshot_path) =
+        args.snapshot.as_deref()
+    {
         let replay = match sentinel_core::adapters::ReplayReader::replay(
             snapshot_path,
             network_passphrase(&args.network),
@@ -617,8 +619,22 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
             }
             Err(_) => String::new(),
         };
-        match ScanContractUseCase::new(replay).execute(request).await {
-            Ok(report) => (report, None, rpc_url),
+        let scan = ScanContractUseCase::new(replay);
+        #[cfg(feature = "tui")]
+        let result = if args.tui {
+            scan.execute_with_keys(request).await
+        } else {
+            scan.execute(request)
+                .await
+                .map(|report| (report, Vec::new()))
+        };
+        #[cfg(not(feature = "tui"))]
+        let result = scan
+            .execute(request)
+            .await
+            .map(|report| (report, Vec::new()));
+        match result {
+            Ok((report, raw_key_xdrs)) => (report, raw_key_xdrs, None, rpc_url),
             Err(error) => {
                 eprintln!("Error: {error}");
                 return EXIT_INVALID_ARGS;
@@ -649,8 +665,22 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
                     return EXIT_INVALID_ARGS;
                 }
             };
-        match ScanContractUseCase::new(reader).execute(request).await {
-            Ok(report) => (report, Some(network_reader), rpc_url),
+        let scan = ScanContractUseCase::new(reader);
+        #[cfg(feature = "tui")]
+        let result = if args.tui {
+            scan.execute_with_keys(request).await
+        } else {
+            scan.execute(request)
+                .await
+                .map(|report| (report, Vec::new()))
+        };
+        #[cfg(not(feature = "tui"))]
+        let result = scan
+            .execute(request)
+            .await
+            .map(|report| (report, Vec::new()));
+        match result {
+            Ok((report, raw_key_xdrs)) => (report, raw_key_xdrs, Some(network_reader), rpc_url),
             Err(err) => {
                 eprintln!("Error: {err}");
                 return match err {
@@ -692,8 +722,16 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
 
     #[cfg(feature = "tui")]
     if args.tui {
-        return crate::commands::tui::run_tui(report, threshold_config, &args.network);
+        return crate::commands::tui::run_tui(
+            report,
+            raw_key_xdrs,
+            threshold_config,
+            &args.network,
+            &rpc_url,
+        );
     }
+    #[cfg(not(feature = "tui"))]
+    let _ = raw_key_xdrs;
     crate::telemetry::record_scan_metrics(&report);
 
     let baseline_diff = baseline_snapshot
