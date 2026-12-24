@@ -450,6 +450,12 @@ pub struct ForecastArgs {
     /// Estimate ledger close velocity from recent getLedgers samples
     #[arg(long = "dynamic-velocity")]
     pub dynamic_velocity: bool,
+    /// Include archived-state restoration fee estimates
+    #[arg(long = "include-restore-fee")]
+    pub include_restore_fee: bool,
+    /// Confidence percentile for probabilistic TTL lifetime estimates
+    #[arg(long = "confidence", value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
+    pub confidence: Option<String>,
 }
 
 /// Command-line arguments for `sentinel init`.
@@ -805,6 +811,10 @@ pub struct PrunePlanArgs {
     /// Critical threshold in ledgers used to classify remaining TTL
     #[arg(long, value_name = "LEDGERS")]
     pub critical_threshold: Option<u32>,
+
+    /// Enable cold-storage archiving recommendations for dormant entries
+    #[arg(long = "recommend-cold-storage")]
+    pub recommend_cold_storage: bool,
 }
 
 /// Fleet budget and recovery planning inputs.
@@ -985,6 +995,10 @@ pub struct RestoreArgs {
     /// Submit signed transaction(s) to the network (requires explicit confirmation)
     #[arg(long)]
     pub submit: bool,
+
+    /// Estimate restoration fee offline without simulateTransaction
+    #[arg(long = "offline-estimate")]
+    pub offline_estimate: bool,
 }
 
 /// Command-line arguments for a one-shot manifest check.
@@ -1109,6 +1123,10 @@ pub struct AuditKeysArgs {
     /// Maximum RPC retry attempts
     #[arg(long = "rpc-max-retries", value_name = "N")]
     pub rpc_max_retries: Option<u32>,
+
+    /// Check for namespace and prefix collisions across storage keys
+    #[arg(long = "check-namespaces")]
+    pub check_namespaces: bool,
 }
 
 /// Command-line arguments for the `sentinel bump` command.

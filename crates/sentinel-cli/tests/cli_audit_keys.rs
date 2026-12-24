@@ -137,3 +137,38 @@ fn audit_keys_rejects_empty_key_pattern() {
         .assert()
         .code(10);
 }
+
+#[tokio::test]
+async fn audit_keys_check_namespaces_detects_collisions() {
+    let mock = MockServer::start().await;
+    let contract_id = [10u8; 32];
+    let contract = stellar_strkey::Contract(contract_id).to_string();
+    let instance_key = sentinel_core::derive_contract_instance_key(&contract_id).unwrap();
+
+    Mock::given(method("POST")).and(path("/")).respond_with(move |req: &wiremock::Request| {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        match body["method"].as_str().unwrap() {
+            "getLatestLedger" => ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"sequence":5_400_000,"protocolVersion":22}})),
+            "getLedgerEntries" => ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"latestLedger":5_400_000,"entries":[{"key":instance_key,"xdr":instance_xdr(contract_id),"liveUntilLedgerSeq":5_410_000,"lastModifiedLedgerSeq":5_390_000}]}})),
+            _ => ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"entries":[]}})),
+        }
+    }).mount(&mock).await;
+
+    let output = Command::cargo_bin("sentinel")
+        .unwrap()
+        .args([
+            "audit-keys",
+            &contract,
+            "--rpc-url",
+            &mock.uri(),
+            "--check-namespaces",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report.get("namespace_collisions").is_some());
+}

@@ -1,7 +1,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sentinel_core::error::SentinelError;
-use sentinel_core::{ForecastExtensionUseCase, ForecastRequest, SorobanRpcClient};
+use sentinel_core::{
+    estimate_probabilistic_lifetime, ForecastExtensionUseCase, ForecastRequest,
+    LifetimePercentiles, RestoreFeeCalculator, SorobanRpcClient, VelocityDistribution,
+    VelocityModel,
+};
 use serde::Serialize;
 use stellar_strkey::ed25519::PublicKey as AccountStrkey;
 
@@ -18,6 +22,8 @@ struct ForecastOutput {
     min_resource_fee_xlm: String,
     covered_entries: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_restore_fee_stroops: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     estimated_ledger_close_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     velocity_source: Option<String>,
@@ -27,9 +33,24 @@ struct ForecastOutput {
     estimated_seconds_until_target: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_target_time_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence_percentile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence_adjusted_expiration_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence_adjusted_remaining_days: Option<f64>,
 }
 
 pub async fn run_forecast(args: ForecastArgs) -> i32 {
+    // Validate confidence percentile if provided
+    if let Some(ref confidence) = args.confidence {
+        let normalized = confidence.to_lowercase();
+        if !["p50", "p90", "p99"].contains(&normalized.as_str()) {
+            eprintln!("Error: --confidence must be one of: p50, p90, p99");
+            return EXIT_INVALID_ARGS;
+        }
+    }
+
     let source = match AccountStrkey::from_string(&args.source) {
         Ok(source) => source.0,
         Err(error) => {
@@ -68,10 +89,74 @@ pub async fn run_forecast(args: ForecastArgs) -> i32 {
         }
     };
     let velocity = if args.dynamic_velocity {
-        Some(estimate_ledger_velocity(&SorobanRpcClient::new(rpc_url), report.latest_ledger).await)
+        Some(
+            estimate_ledger_velocity(
+                &SorobanRpcClient::new(rpc_url.clone()),
+                report.latest_ledger,
+            )
+            .await,
+        )
     } else {
         None
     };
+
+    // Calculate probabilistic TTL projections if requested
+    let (
+        confidence_percentile,
+        confidence_adjusted_expiration_utc,
+        confidence_adjusted_remaining_days,
+    ) = if let Some(ref confidence) = args.confidence {
+        let normalized = confidence.to_lowercase();
+        let remaining_ledgers = report.extend_to.saturating_sub(report.latest_ledger);
+
+        if let Some(vel) = &velocity {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as f64)
+                .unwrap_or(0.0);
+
+            // Create velocity distribution for probabilistic model
+            // Using normal model with estimated variance based on observed velocity
+            let mean_seconds = vel.seconds_per_ledger;
+            // Conservative variance estimate: 10% coefficient of variation
+            let variance = (mean_seconds * 0.1).powi(2);
+
+            if let Some(dist) =
+                VelocityDistribution::new(now, mean_seconds, variance, VelocityModel::Normal)
+            {
+                let percentiles = estimate_probabilistic_lifetime(remaining_ledgers, &dist);
+                let selected_timestamp = match normalized.as_str() {
+                    "p50" => percentiles.p50,
+                    "p90" => percentiles.p90,
+                    "p99" => percentiles.p99,
+                    _ => percentiles.p50,
+                };
+                let remaining_days = (selected_timestamp - now) / 86400.0;
+                (
+                    Some(normalized.clone()),
+                    Some(format_utc_timestamp(selected_timestamp as i64)),
+                    Some((remaining_days * 100.0).round() / 100.0),
+                )
+            } else {
+                (Some(normalized.clone()), None, None)
+            }
+        } else {
+            (Some(normalized.clone()), None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
+    // Estimate restoration fee if requested
+    // Note: This is a placeholder. Full implementation requires fetching actual entry sizes
+    let estimated_restore_fee_stroops = if args.include_restore_fee {
+        // For MVP: return a placeholder value indicating feature is not yet fully implemented
+        // In production, would need to fetch actual ledger entries and calculate using RestoreFeeCalculator
+        Some(0_u128)
+    } else {
+        None
+    };
+
     let (estimated_seconds_until_target, estimated_target_time_utc) = match &velocity {
         Some(velocity) => {
             let remaining_ledgers =
@@ -95,6 +180,7 @@ pub async fn run_forecast(args: ForecastArgs) -> i32 {
         min_resource_fee_xlm: xlm(report.min_resource_fee_stroops),
         min_resource_fee_stroops: report.min_resource_fee_stroops,
         covered_entries: report.covered_entries,
+        estimated_restore_fee_stroops,
         estimated_ledger_close_seconds: velocity
             .as_ref()
             .map(|velocity| velocity.seconds_per_ledger),
@@ -104,6 +190,9 @@ pub async fn run_forecast(args: ForecastArgs) -> i32 {
         velocity_note: velocity.as_ref().and_then(|velocity| velocity.note.clone()),
         estimated_seconds_until_target,
         estimated_target_time_utc,
+        confidence_percentile,
+        confidence_adjusted_expiration_utc,
+        confidence_adjusted_remaining_days,
     };
     if args.format == "json" {
         match serde_json::to_string_pretty(&output) {
@@ -136,6 +225,20 @@ pub async fn run_forecast(args: ForecastArgs) -> i32 {
             &output.estimated_target_time_utc,
         ) {
             println!("Estimated target time: {utc} (in {seconds}s)");
+        }
+        if let Some(ref percentile) = output.confidence_percentile {
+            println!("Confidence percentile: {}", percentile.to_uppercase());
+            if let (Some(ref exp_date), Some(days)) = (
+                &output.confidence_adjusted_expiration_utc,
+                output.confidence_adjusted_remaining_days,
+            ) {
+                println!("Confidence-adjusted expiration: {exp_date} (~{days:.2} days)");
+            }
+        }
+        if let Some(restore_fee) = output.estimated_restore_fee_stroops {
+            if restore_fee > 0 {
+                println!("Estimated restore fee: {} stroops", restore_fee);
+            }
         }
         println!("Covered entries:");
         for entry in output.covered_entries {

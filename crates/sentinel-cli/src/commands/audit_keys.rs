@@ -5,7 +5,8 @@ use std::time::Duration;
 use sentinel_core::adapters::{parse_contract_id, parse_key_expr, SorobanRpcClient};
 use sentinel_core::domain::key_pattern::{parse_key_pattern, KeyPattern, KeyPatternToken};
 use sentinel_core::domain::{
-    analyze_storage_entry, AuditEntry, StorageAuditReport, MAX_SOROBAN_ENTRY_BYTES,
+    analyze_storage_entry, detect_shadowed_keys, AuditEntry, KeyCollisionWarning,
+    StorageAuditReport, MAX_SOROBAN_ENTRY_BYTES,
 };
 use sentinel_core::usecases::{ScanContractUseCase, ScanRequest};
 use sentinel_core::{
@@ -35,7 +36,10 @@ fn resolve_rpc_url(network: &str, override_url: Option<&str>) -> Result<String, 
     }
 }
 
-fn render_text(report: &StorageAuditReport) -> String {
+fn render_text(
+    report: &StorageAuditReport,
+    namespace_collisions: &[KeyCollisionWarning],
+) -> String {
     let mut out = format!(
         "Storage Audit: {} | Network: {} | Latest Ledger: {}\n",
         report.contract_id, report.network, report.latest_ledger
@@ -60,6 +64,21 @@ fn render_text(report: &StorageAuditReport) -> String {
         ));
     }
     out.push_str("+----------------------+-------------+------------+------------------+----------------------------------------------------------+\n");
+
+    if !namespace_collisions.is_empty() {
+        out.push_str("\nNamespace Collisions Detected:\n");
+        for collision in namespace_collisions {
+            out.push_str(&format!(
+                "  - {} ({}) collides with {} ({}): {:?}\n",
+                collision.first_key,
+                collision.first_durability,
+                collision.second_key,
+                collision.second_durability,
+                collision.kind
+            ));
+        }
+    }
+
     for recommendation in &report.recommendations {
         out.push_str(&format!("Recommendation: {}\n", recommendation));
     }
@@ -334,21 +353,43 @@ pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
         recommendations,
     };
 
+    // Check for namespace collisions if requested
+    let namespace_collisions = if args.check_namespaces {
+        detect_shadowed_keys(&scan.entries)
+    } else {
+        Vec::new()
+    };
+
     match args.format.to_lowercase().as_str() {
         "text" => {
-            println!("{}", render_text(&report));
+            println!("{}", render_text(&report, &namespace_collisions));
             EXIT_OK
         }
-        "json" => match serde_json::to_string_pretty(&report) {
-            Ok(json) => {
-                println!("{}", json);
-                EXIT_OK
-            }
-            Err(e) => {
+        "json" => {
+            let mut json_value = serde_json::to_value(&report).map_err(|e| {
                 eprintln!("Error: {}", e);
                 EXIT_INVALID_ARGS
+            })?;
+
+            // Add namespace_collisions to JSON output
+            if let Some(obj) = json_value.as_object_mut() {
+                obj.insert(
+                    "namespace_collisions".to_string(),
+                    serde_json::to_value(&namespace_collisions).unwrap_or(serde_json::Value::Null),
+                );
             }
-        },
+
+            match serde_json::to_string_pretty(&json_value) {
+                Ok(json) => {
+                    println!("{}", json);
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    EXIT_INVALID_ARGS
+                }
+            }
+        }
         _ => {
             eprintln!("Error: Unsupported format. Supported formats: text, json");
             EXIT_INVALID_ARGS

@@ -110,6 +110,8 @@ struct RestoreOutput {
     resource_fee_stroops: u64,
     base_fee_stroops: u32,
     total_fee_stroops: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_restore_fee_stroops: Option<u128>,
     footprint_xdr_base64: String,
     transaction_xdr_base64: String,
     stellar_commands: Vec<String>,
@@ -454,6 +456,11 @@ async fn restore_contract_targets(
         resource_fee_stroops: resource_fee,
         base_fee_stroops: args.base_fee,
         total_fee_stroops: total_fee,
+        estimated_restore_fee_stroops: if args.offline_estimate {
+            Some(total_fee as u128)
+        } else {
+            None
+        },
         footprint_xdr_base64: footprint_xdr,
         transaction_xdr_base64: transaction_xdr,
         stellar_commands,

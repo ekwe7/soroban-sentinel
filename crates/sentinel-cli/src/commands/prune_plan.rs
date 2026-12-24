@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sentinel_core::adapters::{parse_contract_id, safe_xdr_limits, SorobanRpcClient};
 use sentinel_core::domain::{
-    evaluate_risk_for_durability, project_exhaustion, Durability, RiskLevel, ThresholdConfig,
+    evaluate_risk_for_durability, project_exhaustion, recommend_archival, ArchivalPolicy,
+    ArchivalRecommendation, Durability, EntryType, ExtensionHistory, RiskLevel, StorageEntry,
+    ThresholdConfig,
 };
 use sentinel_core::usecases::{ScanContractUseCase, ScanRequest, TTLReport};
 use sentinel_core::{
@@ -33,6 +36,8 @@ struct PlannedEntry {
     status: String,
     safety: String,
     referenced_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cold_storage_recommendation: Option<ArchivalRecommendation>,
 }
 
 #[derive(Serialize)]
@@ -337,6 +342,7 @@ struct PlannedInput {
     remaining_ledgers: i64,
     status: RiskLevel,
     referenced_by: Vec<String>,
+    cold_storage_recommendation: Option<ArchivalRecommendation>,
 }
 
 fn make_planned_entry(
@@ -375,6 +381,7 @@ fn make_planned_entry(
         status: input.status.to_string().to_lowercase(),
         safety: safety.to_string(),
         referenced_by: input.referenced_by,
+        cold_storage_recommendation: input.cold_storage_recommendation,
     }
 }
 
@@ -385,14 +392,61 @@ fn planned_entries(
     raw: &HashMap<String, RawLedgerEntry>,
     anchor_timestamp: i64,
     thresholds: &ThresholdConfig,
+    recommend_cold_storage: bool,
 ) -> Vec<PlannedEntry> {
     let active = active_value_bytes(report, marked, derived, raw);
+
+    // Set up cold storage policy if recommendations are enabled
+    let cold_storage_policy = if recommend_cold_storage {
+        Some(ArchivalPolicy {
+            minimum_byte_size: 1024,          // 1 KiB minimum
+            minimum_inactive_ledgers: 120960, // ~7 days
+            projection_years: 2,
+            rent_stroops_per_kib_ledger: 0.001,
+            restoration_base_stroops: 10000.0,
+            restoration_stroops_per_kib: 5000.0,
+        })
+    } else {
+        None
+    };
+
     let mut entries = Vec::new();
     for entry in &report.entries {
         if !marked.contains(&entry.key_identifier) {
             continue;
         }
         let referenced_by = references_for(&entry.key_identifier, derived, &active);
+
+        // Calculate cold storage recommendation if enabled
+        let cold_storage_recommendation = if let Some(ref policy) = cold_storage_policy {
+            // Create a simple extension history (no extensions observed)
+            let history = ExtensionHistory {
+                first_ledger: entry.last_modified_ledger,
+                last_ledger: report.latest_ledger,
+                extension_count: 0,
+            };
+
+            // Construct a StorageEntry from the scan entry data
+            let storage_entry = StorageEntry::new(
+                entry.key_identifier.clone(),
+                entry.entry_type,
+                entry.durability,
+                entry.byte_size,
+                entry.live_until_ledger,
+                entry.last_modified_ledger,
+            );
+
+            recommend_archival(
+                &storage_entry,
+                history,
+                policy,
+                report.latest_ledger,
+                report.ledger_velocity_seconds,
+            )
+        } else {
+            None
+        };
+
         entries.push(make_planned_entry(
             PlannedInput {
                 identifier: entry.key_identifier.clone(),
@@ -401,6 +455,7 @@ fn planned_entries(
                 remaining_ledgers: entry.remaining_ledgers,
                 status: entry.status,
                 referenced_by,
+                cold_storage_recommendation,
             },
             report,
             anchor_timestamp,
@@ -641,6 +696,7 @@ pub async fn run_prune_plan(args: PrunePlanArgs) -> i32 {
         &raw,
         anchor_timestamp,
         &thresholds,
+        args.recommend_cold_storage,
     );
     let calendar = build_calendar(&entries);
     let warnings: Vec<String> = entries
