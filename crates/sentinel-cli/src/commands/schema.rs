@@ -12,58 +12,35 @@ pub fn generate_schema() -> Result<String, String> {
     Ok(json)
 }
 
-/// Lints a manifest file, validates its contents, and prints results.
-///
-/// This function:
-/// 1. Loads the manifest from the given path
-/// 2. Validates contract ID strkey checksums
-/// 3. Ensures warning_threshold > critical_threshold
-/// 4. Prints validation errors/warnings to stderr
-/// 5. Returns (exit_code, validation_summary)
-pub fn lint_manifest(manifest_path: &str) -> (i32, String) {
+/// Emit exactly one JSON object even when parsing fails.
+pub fn lint_manifest(manifest_path: &str, output: &str) -> i32 {
     let path = std::path::Path::new(manifest_path);
-
-    // Try to load the manifest
-    let config = match ManifestConfig::load(path) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("Error: {}", err);
-            return (10, err);
-        }
-    };
-
-    // If we got here, validation passed
-    let mut summary = String::new();
-    summary.push_str(&format!(
-        "Manifest '{}' validated successfully:\n",
-        path.display()
-    ));
-    summary.push_str(&format!("  Network: {}\n", config.network));
-    summary.push_str(&format!("  Contracts: {}\n", config.contracts.len()));
-    summary.push_str(&format!(
-        "  Warning threshold: {}\n",
-        config.warning_threshold
-    ));
-    summary.push_str(&format!(
-        "  Critical threshold: {}\n",
-        config.critical_threshold
-    ));
-
-    // Print contract-specific details
-    for contract in &config.contracts {
-        summary.push_str(&format!(
-            "  Contract '{}': warning={}, critical={}\n",
-            contract.contract_id,
-            contract
-                .warning_threshold
-                .unwrap_or(config.warning_threshold),
-            contract
-                .critical_threshold
-                .unwrap_or(config.critical_threshold),
-        ));
+    let format = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    let mut count = 0;
+    let result = crate::config::lint_file(path, &format, &mut count);
+    let valid = result.is_ok();
+    if output == "json" {
+        println!(
+            "{}",
+            serde_json::json!({
+                "valid": valid, "format": format, "contract_count": count,
+                "errors": result.err().into_iter().collect::<Vec<_>>()
+            })
+        );
+    } else if let Err(error) = result {
+        eprintln!("Error: {manifest_path}: {error}");
+    } else {
+        println!("Manifest '{manifest_path}' validated successfully: {count} contracts");
     }
-
-    (0, summary)
+    if valid {
+        super::EXIT_OK
+    } else {
+        super::EXIT_INVALID_ARGS
+    }
 }
 
 /// Entry point for the `sentinel schema --manifest <PATH>` command.

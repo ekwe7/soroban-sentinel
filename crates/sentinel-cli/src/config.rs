@@ -27,6 +27,7 @@ const MAX_CONTRACTS: usize = 100;
 /// A manifest file defines a fleet of Soroban contracts to monitor,
 /// along with threshold settings for risk classification.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestConfig {
     /// Target network (testnet, mainnet, futurenet, local)
     pub network: String,
@@ -45,81 +46,60 @@ pub struct ManifestConfig {
 }
 
 impl ManifestConfig {
-    /// Load and validate a manifest from the given file path.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Err(format!("Manifest file not found: {}", path.display()));
-        }
-
-        let contents = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read manifest file '{}': {}", path.display(), e))?;
-
-        let config: Self = serde_json::from_str(&contents)
-            .map_err(|e| format!("Malformed manifest JSON in '{}': {}", path.display(), e))?;
-
-        config.validate()?;
-
-        Ok(config)
+    fn load(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("Malformed manifest JSON: {e}"))
     }
 
-    /// Validate the manifest configuration.
     fn validate(&self) -> Result<(), String> {
-        // Validate network name
-        match self.network.as_str() {
-            "testnet" | "mainnet" | "futurenet" | "local" => {}
-            other => {
-                return Err(format!(
-                    "Invalid network '{}'. Use: testnet, mainnet, futurenet, or local",
-                    other
-                ))
-            }
+        if !matches!(
+            self.network.as_str(),
+            "testnet" | "mainnet" | "futurenet" | "local"
+        ) {
+            return Err(format!("Invalid network '{}'", self.network));
         }
-
-        // Validate contract IDs and ensure warning_threshold > critical_threshold
+        check_count(self.contracts.len())?;
+        resolve_threshold_config(self.warning_threshold, Some(self.critical_threshold))
+            .map_err(|e| format!("warning_threshold / critical_threshold: {e}"))?;
+        let mut seen = std::collections::HashSet::new();
         for contract in &self.contracts {
-            // Validate contract Strkey format (must start with C for contracts or G for accounts)
-            let contract_id = &contract.contract_id;
-            if contract_id.is_empty()
-                || (!contract_id.starts_with('C')
-                    && !contract_id.starts_with('G')
-                    && !contract_id.starts_with('S'))
-            {
-                return Err(format!(
-                    "Invalid contract ID '{}'. Strkey must start with 'C' (contract), 'G' (account), or 'S' (seed)",
-                    contract_id
-                ));
+            let id = &contract.contract_id;
+            if !seen.insert(id) {
+                return Err(format!("Duplicate contract ID {id}"));
             }
-
-            // Ensure warning_threshold is strictly greater than critical_threshold
-            if self.warning_threshold <= self.critical_threshold {
-                return Err(format!(
-                    "warning_threshold ({}) must be strictly greater than critical_threshold ({})",
-                    self.warning_threshold, self.critical_threshold
-                ));
-            }
-
-            // Validate contract-specific thresholds if provided
-            if let Some(warn) = contract.warning_threshold {
-                if warn <= self.critical_threshold {
-                    return Err(format!(
-                        "contract '{}' warning_threshold ({}) must be strictly greater than global critical_threshold ({})",
-                        contract.contract_id, warn, self.critical_threshold
-                    ));
-                }
-            }
-
-            if let Some(crit) = contract.critical_threshold {
-                if self.warning_threshold <= crit {
-                    return Err(format!(
-                        "contract '{}' critical_threshold ({}) must be strictly less than global warning_threshold ({})",
-                        contract.contract_id, crit, self.warning_threshold
-                    ));
-                }
-            }
+            validate_keys(id, &contract.keys, &contract.key_xdr, &contract.key_expr)
+                .map_err(|e| format!("contract {id}: {e}"))?;
+            resolve_threshold_config(
+                contract.warning_threshold.unwrap_or(self.warning_threshold),
+                Some(
+                    contract
+                        .critical_threshold
+                        .unwrap_or(self.critical_threshold),
+                ),
+            )
+            .map_err(|e| format!("contract {id} warning_threshold / critical_threshold: {e}"))?;
         }
-
         Ok(())
     }
+}
+
+fn validate_keys(
+    address: &str,
+    keys: &[String],
+    xdr: &[String],
+    expressions: &[String],
+) -> Result<(), String> {
+    let id = parse_contract_id(address).map_err(|e| format!("Invalid contract ID: {e}"))?;
+    for expr in expressions {
+        sentinel_core::adapters::parse_key_expr(expr)
+            .map_err(|e| format!("key_expr {expr:?}: {e}"))?;
+    }
+    for key in keys {
+        derive_persistent_symbol_key(&id, key).map_err(|e| format!("keys entry {key:?}: {e}"))?;
+    }
+    for (index, key) in xdr.iter().enumerate() {
+        derive_persistent_xdr_key(&id, key).map_err(|e| format!("key_xdr[{}]: {e}", index + 1))?;
+    }
+    Ok(())
 }
 
 fn default_warning_threshold() -> u32 {
@@ -132,9 +112,16 @@ fn default_critical_threshold() -> u32 {
 
 /// Configuration for a single contract within a manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestContractConfig {
     /// Target Soroban contract address (C... Strkey format)
     pub contract_id: String,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub key_xdr: Vec<String>,
+    #[serde(default)]
+    pub key_expr: Vec<String>,
 
     /// Per-contract warning threshold (overrides global if set)
     #[serde(default)]
@@ -176,6 +163,8 @@ struct Contract {
     keys: Vec<String>,
     #[serde(default)]
     key_xdr: Vec<String>,
+    #[serde(default)]
+    key_expr: Vec<String>,
     #[serde(alias = "threshold")]
     warning_threshold: Option<u32>,
     critical_threshold: Option<u32>,
@@ -193,14 +182,48 @@ pub struct ContractScan {
 
 /// Read a bounded manifest and validate the entire fleet before returning scan requests.
 pub fn load_manifest(path: &Path, rpc_env: Option<&str>) -> Result<ManifestScan, String> {
-    let mut bytes = Vec::new();
+    read_manifest(path)
+        .and_then(|text| parse_manifest(text.as_bytes(), rpc_env))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn read_manifest(path: &Path) -> Result<String, String> {
+    let mut text = String::new();
     File::open(path)
         .and_then(|file| {
             file.take((MAX_FILE_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
+                .read_to_string(&mut text)
         })
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    parse_manifest(&bytes, rpc_env).map_err(|error| format!("{}: {error}", path.display()))
+        .map_err(|e| e.to_string())?;
+    if text.len() > MAX_FILE_BYTES {
+        return Err(format!("manifest exceeds {MAX_FILE_BYTES} bytes"));
+    }
+    Ok(text)
+}
+
+pub fn lint_file(path: &Path, format: &str, count: &mut usize) -> Result<(), String> {
+    let text = read_manifest(path)?;
+    match format {
+        "json" => {
+            let manifest = ManifestConfig::load(&text)?;
+            *count = manifest.contracts.len();
+            manifest.validate()
+        }
+        "toml" => {
+            let raw: Manifest = toml::from_str(&text).map_err(|e| e.to_string())?;
+            *count = raw.contracts.len();
+            let fleet = validate_fleet(raw, None)?;
+            let mut seen = std::collections::HashSet::new();
+            for contract in fleet.contracts {
+                let id = contract.request.contract_id_strkey;
+                if !seen.insert(id.clone()) {
+                    return Err(format!("Duplicate contract ID {id}"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err("Expected a .toml or .json manifest".into()),
+    }
 }
 
 fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, String> {
@@ -209,12 +232,20 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "manifest must be UTF-8".to_owned())?;
     let raw: Manifest = toml::from_str(text).map_err(|error| error.to_string())?;
-    if !(1..=MAX_CONTRACTS).contains(&raw.contracts.len()) {
+    validate_fleet(raw, rpc_env)
+}
+
+fn check_count(count: usize) -> Result<(), String> {
+    if !(1..=MAX_CONTRACTS).contains(&count) {
         return Err(format!(
             "manifest must contain 1 to {MAX_CONTRACTS} contracts"
         ));
     }
+    Ok(())
+}
 
+fn validate_fleet(raw: Manifest, rpc_env: Option<&str>) -> Result<ManifestScan, String> {
+    check_count(raw.contracts.len())?;
     let defaults = raw.defaults;
     let network = defaults.network.as_deref().unwrap_or("testnet");
     if let Some(url) = &defaults.rpc_url {
@@ -248,26 +279,24 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
                 let contract: Contract = value
                     .try_into()
                     .map_err(|e: toml::de::Error| e.to_string())?;
-                let id = parse_contract_id(&contract.id).map_err(|e| e.to_string())?;
+                validate_keys(
+                    &contract.id,
+                    &contract.keys,
+                    &contract.key_xdr,
+                    &contract.key_expr,
+                )?;
                 let thresholds = resolve_threshold_config(
                     contract.warning_threshold.unwrap_or(warning),
                     contract.critical_threshold.or(defaults.critical_threshold),
                 )?;
-                for key in &contract.keys {
-                    derive_persistent_symbol_key(&id, key)
-                        .map_err(|error| format!("keys entry {key:?}: {error}"))?;
-                }
-                for (index, key) in contract.key_xdr.iter().enumerate() {
-                    derive_persistent_xdr_key(&id, key)
-                        .map_err(|error| format!("key_xdr[{}]: {error}", index + 1))?;
-                }
                 Ok(ContractScan {
                     name: contract.name,
                     request: ScanRequest::new(contract.id)
                         .with_network(network)
                         .with_threshold_config(thresholds)
                         .with_persistent_symbols(contract.keys)
-                        .with_persistent_xdr_keys(contract.key_xdr),
+                        .with_persistent_xdr_keys(contract.key_xdr)
+                        .with_persistent_key_exprs(contract.key_expr),
                 })
             })();
             result.map_err(|error| format!("{label}: {error}"))

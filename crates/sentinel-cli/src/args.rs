@@ -56,7 +56,7 @@ pub enum Commands {
     /// Monitor one contract and notify configured incident providers
     Watch(Box<WatchArgs>),
 
-    /// Lint a manifest file and export JSON Schema for IDE autocompletion
+    /// Validate a TOML or JSON manifest without contacting the network
     LintManifest(LintManifestArgs),
 
     /// Export JSON Schema for IDE autocompletion (VS Code / IntelliJ)
@@ -737,9 +737,13 @@ pub struct ScanArgs {
 /// Command-line arguments for the `sentinel lint-manifest` command.
 #[derive(Args, Debug, Clone)]
 pub struct LintManifestArgs {
-    /// Path to the manifest JSON file to validate and generate schema from
-    #[arg(long = "manifest", value_name = "PATH")]
-    pub manifest: String,
+    /// TOML fleet or JSON manifest
+    #[arg(value_name = "PATH", required_unless_present = "manifest")]
+    pub path: Option<String>,
+    #[arg(long, conflicts_with = "path", hide = true)]
+    pub manifest: Option<String>,
+    #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    pub format: String,
 }
 
 /// Command-line arguments for the `sentinel schema` command.

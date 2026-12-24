@@ -91,9 +91,11 @@ async fn main() {
         Commands::PrunePlan(args) => commands::run_prune_plan(args).await,
         Commands::Bundle(args) => commands::run_bundle(args).await,
         Commands::LintManifest(args) => {
-            let (code, summary) = commands::lint_manifest(&args.manifest);
-            println!("{}", summary);
-            code
+            let path = args
+                .path
+                .or(args.manifest)
+                .expect("clap requires a manifest");
+            commands::lint_manifest(&path, &args.format)
         }
         Commands::Schema(args) => commands::schema_command(&args.manifest),
         Commands::AuditKeys(args) => commands::run_audit_keys(args).await,
