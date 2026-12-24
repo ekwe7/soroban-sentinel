@@ -540,15 +540,23 @@ pub struct KeyDiffArgs {
 #[derive(Args, Debug, Clone)]
 pub struct DiffNetworksArgs {
     /// Contract address to scan on both networks
-    #[arg(value_name = "CONTRACT_ID")]
-    pub contract_id: String,
+    #[arg(value_name = "CONTRACT_ID", required_unless_present = "config")]
+    pub contract_id: Option<String>,
+
+    /// Compare each contract and its configured keys in a TOML fleet
+    #[arg(long, value_name="PATH", conflicts_with_all=["contract_id","key","key_xdr","key_expr"])]
+    pub config: Option<std::path::PathBuf>,
+
+    /// Fail the audit when deployed WASM hashes differ
+    #[arg(long)]
+    pub fail_on_wasm_mismatch: bool,
 
     /// First Stellar network
-    #[arg(long = "network-a", value_name = "NET_A")]
+    #[arg(long = "network-a", value_name = "NET_A", default_value = "testnet")]
     pub network_a: String,
 
     /// Second Stellar network
-    #[arg(long = "network-b", value_name = "NET_B")]
+    #[arg(long = "network-b", value_name = "NET_B", default_value = "mainnet")]
     pub network_b: String,
 
     /// Custom Soroban RPC endpoint for network A
@@ -580,7 +588,7 @@ pub struct DiffNetworksArgs {
     pub key_expr: Vec<String>,
 
     /// Output format
-    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "markdown"])]
     pub format: String,
 }
 

@@ -16,6 +16,11 @@ struct NetworkDiffReport {
     contract_id: String,
     network_a: String,
     network_b: String,
+    missing_a: bool,
+    missing_b: bool,
+    wasm_hash_a: Option<String>,
+    wasm_hash_b: Option<String>,
+    wasm_mismatch: bool,
     latest_ledger_a: u32,
     latest_ledger_b: u32,
     ttl_drift_threshold: u32,
@@ -55,41 +60,107 @@ pub async fn run_diff_networks(args: DiffNetworksArgs) -> i32 {
         }
     };
 
-    let request_a = build_scan_request(&args, &args.network_a);
-    let request_b = build_scan_request(&args, &args.network_b);
+    let requests = if let Some(path) = &args.config {
+        match crate::config::load_manifest(path, None) {
+            Ok(fleet) => fleet.contracts.into_iter().map(|c| c.request).collect(),
+            Err(error) => {
+                eprintln!("Invalid fleet: {error}");
+                return EXIT_INVALID_ARGS;
+            }
+        }
+    } else {
+        vec![
+            ScanRequest::new(args.contract_id.as_deref().expect("required by clap"))
+                .with_persistent_symbols(args.key.clone())
+                .with_persistent_xdr_keys(args.key_xdr.clone())
+                .with_persistent_key_exprs(args.key_expr.clone()),
+        ]
+    };
+
+    // Both networks run together. Bound fleet fan-out and preserve manifest order.
+    let mut reports = Vec::with_capacity(requests.len());
+    for batch in requests.chunks(8) {
+        let mut tasks = Vec::new();
+        for request in batch {
+            tasks.push(tokio::spawn(compare_contract(
+                args.clone(),
+                request.clone(),
+                rpc_url_a.clone(),
+                rpc_url_b.clone(),
+            )));
+        }
+        for task in tasks {
+            match task.await {
+                Ok(Ok(report)) => reports.push(report),
+                Ok(Err(code)) => return code,
+                Err(error) => {
+                    eprintln!("Network comparison failed: {error}");
+                    return EXIT_RPC_FAILURE;
+                }
+            }
+        }
+    }
+
+    if args.format == "json" {
+        let result = if args.config.is_some() {
+            serde_json::to_string_pretty(&serde_json::json!({"contracts": reports}))
+        } else {
+            serde_json::to_string_pretty(&reports[0])
+        };
+        match result {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("Error serializing comparison: {error}");
+                return EXIT_RPC_FAILURE;
+            }
+        }
+    } else {
+        for report in &reports {
+            render_table(report, args.format == "markdown");
+        }
+    }
+    if args.fail_on_wasm_mismatch && reports.iter().any(|r| r.wasm_mismatch) {
+        crate::commands::EXIT_CRITICAL_OR_ARCHIVED
+    } else if reports
+        .iter()
+        .any(|r| r.significant_changes > 0 || r.missing_a || r.missing_b)
+    {
+        EXIT_WARN
+    } else {
+        EXIT_OK
+    }
+}
+
+async fn compare_contract(
+    args: DiffNetworksArgs,
+    request: ScanRequest,
+    rpc_url_a: String,
+    rpc_url_b: String,
+) -> Result<NetworkDiffReport, i32> {
+    let request_a = request.clone().with_network(&args.network_a);
+    let request_b = request.with_network(&args.network_b);
     let scan_a = ScanContractUseCase::new(SorobanRpcClient::new(rpc_url_a));
     let scan_b = ScanContractUseCase::new(SorobanRpcClient::new(rpc_url_b));
     let (result_a, result_b) = tokio::join!(
         scan_a.execute_with_keys(request_a),
         scan_b.execute_with_keys(request_b)
     );
-    let (report_a, keys_a) = match result_a {
-        Ok(result) => result,
-        Err(error) => {
-            return print_scan_error("network A", error);
-        }
+    let (report_a, keys_a) = result_a.map_err(|e| print_scan_error("network A", e))?;
+    let (report_b, keys_b) = result_b.map_err(|e| print_scan_error("network B", e))?;
+    let invalid_scan = |error: String| {
+        eprintln!("Error comparing network scans: {error}");
+        EXIT_RPC_FAILURE
     };
-    let (report_b, keys_b) = match result_b {
-        Ok(result) => result,
-        Err(error) => {
-            return print_scan_error("network B", error);
-        }
-    };
-
-    let observed_a = match observed_entries(&report_a.entries, &keys_a) {
-        Ok(entries) => entries,
-        Err(error) => {
-            eprintln!("Error comparing network scans: {error}");
-            return EXIT_RPC_FAILURE;
-        }
-    };
-    let observed_b = match observed_entries(&report_b.entries, &keys_b) {
-        Ok(entries) => entries,
-        Err(error) => {
-            eprintln!("Error comparing network scans: {error}");
-            return EXIT_RPC_FAILURE;
-        }
-    };
+    let observed_a = observed_entries(&report_a.entries, &keys_a).map_err(invalid_scan)?;
+    let observed_b = observed_entries(&report_b.entries, &keys_b).map_err(invalid_scan)?;
+    let missing_a = !observed_a
+        .values()
+        .any(|e| e.entry_type == EntryType::ContractInstance);
+    let missing_b = !observed_b
+        .values()
+        .any(|e| e.entry_type == EntryType::ContractInstance);
+    let wasm_mismatch =
+        !missing_a && !missing_b && report_a.contract_code_hash != report_b.contract_code_hash;
     let keys: BTreeSet<_> = observed_a
         .keys()
         .chain(observed_b.keys())
@@ -145,8 +216,13 @@ pub async fn run_diff_networks(args: DiffNetworksArgs) -> i32 {
     }
 
     let significant_changes = entries.iter().filter(|entry| entry.significant).count();
-    let report = NetworkDiffReport {
-        contract_id: args.contract_id,
+    Ok(NetworkDiffReport {
+        contract_id: report_a.contract_id,
+        missing_a,
+        missing_b,
+        wasm_hash_a: report_a.contract_code_hash,
+        wasm_hash_b: report_b.contract_code_hash,
+        wasm_mismatch,
         network_a: args.network_a,
         network_b: args.network_b,
         latest_ledger_a: report_a.latest_ledger,
@@ -154,32 +230,7 @@ pub async fn run_diff_networks(args: DiffNetworksArgs) -> i32 {
         ttl_drift_threshold: args.ttl_drift_threshold,
         significant_changes,
         entries,
-    };
-    if args.format == "json" {
-        match serde_json::to_string_pretty(&report) {
-            Ok(output) => println!("{output}"),
-            Err(error) => {
-                eprintln!("Error serializing network comparison: {error}");
-                return EXIT_RPC_FAILURE;
-            }
-        }
-    } else {
-        render_table(&report);
-    }
-
-    if significant_changes == 0 {
-        EXIT_OK
-    } else {
-        EXIT_WARN
-    }
-}
-
-fn build_scan_request(args: &DiffNetworksArgs, network: &str) -> ScanRequest {
-    ScanRequest::new(&args.contract_id)
-        .with_network(network)
-        .with_persistent_symbols(args.key.clone())
-        .with_persistent_xdr_keys(args.key_xdr.clone())
-        .with_persistent_key_exprs(args.key_expr.clone())
+    })
 }
 
 fn observed_entries<'a>(
@@ -197,7 +248,16 @@ fn observed_entries<'a>(
         .iter()
         .zip(entries)
         .filter(|(_, entry)| entry.live_until_ledger != 0 && entry.status != RiskLevel::Archived)
-        .map(|(key, entry)| (key.clone(), entry))
+        // Each deployment has one code entry. Its ledger key contains the
+        // WASM hash, so comparing by XDR would lose TTL deltas on upgrades.
+        .map(|(key, entry)| {
+            let identity = if entry.entry_type == EntryType::ContractCode {
+                "contract-code".to_owned()
+            } else {
+                key.clone()
+            };
+            (identity, entry)
+        })
         .collect())
 }
 
@@ -205,6 +265,9 @@ fn display_key(key_xdr: &str, entry: Option<&StorageEntryReport>) -> String {
     let label = entry
         .map(|entry| entry.key_identifier.as_str())
         .unwrap_or("unknown");
+    if key_xdr == "contract-code" {
+        return label.to_owned();
+    }
     let fingerprint_len = key_xdr.len().min(12);
     format!("{label} [{}]", &key_xdr[..fingerprint_len])
 }
@@ -271,41 +334,71 @@ fn print_scan_error(network: &str, error: SentinelError) -> i32 {
     }
 }
 
-fn render_table(report: &NetworkDiffReport) {
+fn render_table(report: &NetworkDiffReport, markdown: bool) {
+    let heading = if markdown { "### " } else { "" };
     println!(
-        "{} on {} (ledger {}) vs {} (ledger {})",
+        "{heading}{} on {} (ledger {}) vs {} (ledger {})",
         report.contract_id,
         report.network_a,
         report.latest_ledger_a,
         report.network_b,
         report.latest_ledger_b
     );
+    let deployment = |missing, hash: Option<&str>| {
+        if missing {
+            "missing deployment".to_owned()
+        } else {
+            hash.unwrap_or("no WASM").to_owned()
+        }
+    };
     println!(
-        "{:<44} | {:<18} | {:<18} | {:>13} | change",
-        "Entry key", "A durability / TTL", "B durability / TTL", "B - A ledgers"
+        "WASM A: {} / B: {}{}",
+        deployment(report.missing_a, report.wasm_hash_a.as_deref()),
+        deployment(report.missing_b, report.wasm_hash_b.as_deref()),
+        if report.wasm_mismatch {
+            " (WASM mismatch)"
+        } else {
+            ""
+        }
     );
-    println!("{}", "-".repeat(116));
+    println!();
+    println!("| Entry key | A durability / TTL / status | B durability / TTL / status | B - A ledgers | change |");
+    if markdown {
+        println!("|---|---|---|---:|---|");
+    }
     for entry in &report.entries {
-        let a = format_side(entry.durability_a, entry.remaining_ledgers_a);
-        let b = format_side(entry.durability_b, entry.remaining_ledgers_b);
+        let a = format_side(
+            entry.durability_a,
+            entry.remaining_ledgers_a,
+            entry.status_a,
+        );
+        let b = format_side(
+            entry.durability_b,
+            entry.remaining_ledgers_b,
+            entry.status_b,
+        );
         let delta = entry
             .remaining_ledgers_delta
             .map(|delta| delta.to_string())
             .unwrap_or_else(|| "-".to_string());
-        println!(
-            "{:<44} | {:<18} | {:<18} | {:>13} | {}",
-            entry.key, a, b, delta, entry.change
-        );
+        let key = entry.key.replace('|', r"\|").replace(['\n', '\r'], " ");
+        println!("| {key} | {a} | {b} | {delta} | {} |", entry.change);
     }
     println!(
-        "Significant changes: {} (TTL drift threshold: {} ledgers)",
+        "\nSignificant changes: {} (TTL drift threshold: {} ledgers)\n",
         report.significant_changes, report.ttl_drift_threshold
     );
 }
 
-fn format_side(durability: Option<Durability>, remaining_ledgers: Option<i64>) -> String {
-    match (durability, remaining_ledgers) {
-        (Some(durability), Some(remaining)) => format!("{durability} / {remaining}"),
+fn format_side(
+    durability: Option<Durability>,
+    remaining_ledgers: Option<i64>,
+    status: Option<RiskLevel>,
+) -> String {
+    match (durability, remaining_ledgers, status) {
+        (Some(durability), Some(remaining), Some(status)) => {
+            format!("{durability} / {remaining} / {status:?}")
+        }
         _ => "missing".to_string(),
     }
 }
