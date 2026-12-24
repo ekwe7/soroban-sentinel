@@ -8,6 +8,8 @@ Soroban Sentinel is an autonomous storage Time-To-Live (TTL) monitoring, risk de
 
 ---
 
+See the [port contracts and CLI exit codes](docs/PORT_ADAPTER_CONTRACTS.md) and the [production operations runbook](docs/OPERATIONS_RUNBOOK.md).
+
 ## 1. Getting Started
 
 ### Prerequisites

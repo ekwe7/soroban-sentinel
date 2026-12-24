@@ -15,6 +15,8 @@
 
 ---
 
+See the [port contracts and CLI exit codes](docs/PORT_ADAPTER_CONTRACTS.md) and the [production operations runbook](docs/OPERATIONS_RUNBOOK.md).
+
 ## 1. Problem Statement
 
 On Soroban (Stellar's smart contract platform), ledger state is **ephemeral by default** ([CAP-0046: State Archival](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0046.md)). Unlike the Ethereum Virtual Machine (EVM) where storage persists permanently without ongoing maintenance, Soroban ledger entries—including **Contract Code (WASM)**, **Contract Instance Storage**, and **Persistent Storage Entries**—carry a Time-To-Live (TTL) counter tied directly to Stellar ledger sequences.
