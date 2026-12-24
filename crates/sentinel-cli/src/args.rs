@@ -36,6 +36,9 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Sign envelopes offline or submit signed transactions
+    Tx(TxArgs),
+
     /// Scan a contract and inspect storage entry TTL status and expiry risk
     Scan(Box<ScanArgs>),
     /// Model the expiration timeline of storage entries that will not be renewed
@@ -534,6 +537,46 @@ pub struct KeyDiffArgs {
     /// Disable ANSI color codes in text output
     #[arg(long = "no-color")]
     pub no_color: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct TxArgs {
+    #[command(subcommand)]
+    pub command: TxSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TxSubcommand {
+    /// Sign locally, without RPC or telemetry
+    Sign {
+        #[command(flatten)]
+        input: TxInput,
+        /// Read a Stellar secret seed from this file instead of SENTINEL_SECRET_KEY
+        #[arg(long, alias = "key-file", value_name = "PATH")]
+        secret_file: Option<std::path::PathBuf>,
+        /// Sign the inner transaction of a fee bump before collecting outer signatures
+        #[arg(long)]
+        inner: bool,
+    },
+    /// Send a signed transaction and poll for its final status
+    Submit {
+        #[command(flatten)]
+        input: TxInput,
+        #[arg(long, env = "SOROBAN_RPC_URL", value_name = "URL")]
+        rpc_url: Option<String>,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct TxInput {
+    /// Base64 transaction envelope or a file containing it
+    #[arg(long, value_name = "BASE64_OR_PATH")]
+    pub xdr: String,
+    /// Network used to compute the transaction hash
+    #[arg(long, default_value="testnet", value_parser=["testnet","mainnet","futurenet","local"])]
+    pub network: String,
+    #[arg(long, default_value="text", value_parser=["text","json"])]
+    pub format: String,
 }
 
 /// Command-line arguments for `sentinel diff-networks`.

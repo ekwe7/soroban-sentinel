@@ -78,9 +78,17 @@ async fn main() {
         install_tracer(&cli);
     }
 
-    let telemetry = telemetry::init(&TelemetryConfig::resolve(cli.otlp_endpoint.as_deref()));
+    // An air-gapped signer must never start an OTLP exporter.
+    let config = if matches!(&cli.command, Commands::Tx(args) if matches!(args.command, sentinel_cli::args::TxSubcommand::Sign { .. }))
+    {
+        TelemetryConfig::default()
+    } else {
+        TelemetryConfig::resolve(cli.otlp_endpoint.as_deref())
+    };
+    let telemetry = telemetry::init(&config);
 
     let exit_code = match cli.command {
+        Commands::Tx(args) => commands::tx::run_tx(args).await,
         Commands::ExportOpenapi(args) => commands::run_export_openapi(args),
         Commands::HealthMatrix(args) => commands::run_health_matrix(args).await,
         Commands::TopConsumers(args) => commands::run_top_consumers(args).await,

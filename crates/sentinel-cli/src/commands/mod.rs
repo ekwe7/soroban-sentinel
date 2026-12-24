@@ -33,6 +33,7 @@ pub mod service;
 pub mod trace_route;
 #[cfg(feature = "tui")]
 pub mod tui;
+pub mod tx;
 pub mod watch;
 
 pub use audit_keys::run_audit_keys;
