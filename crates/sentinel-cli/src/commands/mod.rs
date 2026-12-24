@@ -18,6 +18,7 @@ pub mod inclusion_fee;
 pub mod init;
 pub mod key_diff;
 pub mod keys;
+pub mod ledger_history;
 pub mod network;
 pub mod prune_plan;
 pub mod restore;

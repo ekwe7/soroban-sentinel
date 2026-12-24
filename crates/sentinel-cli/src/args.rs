@@ -27,6 +27,8 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Analyze ledger close-time intervals and protocol-version changes
+    LedgerHistory(LedgerHistoryArgs),
     /// Inspect recent contract lifecycle events
     Events(EventsArgs),
     /// Scan a contract and inspect storage entry TTL status and expiry risk
@@ -1550,4 +1552,24 @@ pub struct EventsArgs {
     pub rpc_url: Option<String>,
     #[arg(long, default_value = "testnet")]
     pub network: String,
+}
+
+/// Command-line arguments for `sentinel ledger-history`.
+#[derive(Args, Debug, Clone)]
+pub struct LedgerHistoryArgs {
+    /// First ledger to include
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub start_ledger: u32,
+    /// Maximum number of ledger headers to fetch (1-10000)
+    #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..=10000))]
+    pub limit: u32,
+    /// Target Stellar network
+    #[arg(long, default_value = "testnet", value_name = "NETWORK")]
+    pub network: String,
+    /// Custom Soroban RPC endpoint URL
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Output format
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "csv"])]
+    pub format: String,
 }

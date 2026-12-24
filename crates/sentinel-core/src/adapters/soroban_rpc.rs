@@ -20,6 +20,17 @@ use crate::ports::simulator::SimulationEngine;
 /// Maximum number of keys allowed in a single `getLedgerEntries` request by Soroban RPC.
 pub const MAX_KEYS_PER_REQUEST: usize = 200;
 
+/// Maximum number of ledger headers requested in one `getLedgers` call.
+pub const MAX_LEDGERS_PER_REQUEST: u32 = 200;
+
+/// A compact summary of a ledger returned by Soroban RPC `getLedgers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LedgerSummary {
+    pub sequence: u32,
+    pub close_time: Option<i64>,
+    pub protocol_version: Option<u32>,
+}
+
 /// Maximum number of JSON-RPC calls sent in one HTTP batch.
 pub const MAX_BATCH_REQUESTS: usize = 20;
 
@@ -435,6 +446,82 @@ impl SorobanRpcClient {
             simulation_cache: None,
             telemetry_hook: None,
         }
+    }
+
+    /// Fetch at most `count` ledger headers beginning at `start_ledger`.
+    ///
+    /// Requests are paginated to respect the Soroban RPC `getLedgers` limit.
+    /// RPC errors, including `MethodNotFound`, are returned to the caller.
+    pub async fn get_ledgers_range(
+        &self,
+        start_ledger: u32,
+        count: u32,
+    ) -> SentinelResult<Vec<LedgerSummary>> {
+        if start_ledger == 0 {
+            return Err(SentinelError::InvalidArgument(
+                "start ledger must be greater than zero".to_string(),
+            ));
+        }
+        let mut ledgers = Vec::new();
+        let mut next_ledger = start_ledger;
+        let mut remaining = count;
+
+        while remaining > 0 {
+            let page_limit = remaining.min(MAX_LEDGERS_PER_REQUEST);
+            let result: GetLedgersResult = self
+                .send_rpc_request(
+                    "getLedgers",
+                    GetLedgersParams {
+                        start_ledger: next_ledger,
+                        pagination: PaginationLimit { limit: page_limit },
+                    },
+                )
+                .await?;
+            let mut page = result.ledgers.unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            page.truncate(page_limit as usize);
+
+            let page_len = page.len() as u32;
+            let last_sequence = page
+                .last()
+                .expect("the empty page was handled above")
+                .sequence;
+            if page[0].sequence < next_ledger
+                || page
+                    .windows(2)
+                    .any(|pair| pair[0].sequence >= pair[1].sequence)
+            {
+                return Err(SentinelError::RpcResponseError {
+                    code: -32603,
+                    message: format!(
+                        "getLedgers returned an invalid ledger sequence range at or after {next_ledger}"
+                    ),
+                });
+            }
+
+            ledgers.extend(page.into_iter().map(|ledger| LedgerSummary {
+                sequence: ledger.sequence,
+                close_time: ledger.ledger_close_time,
+                protocol_version: ledger.protocol_version,
+            }));
+            remaining -= page_len;
+
+            if page_len < page_limit || remaining == 0 {
+                break;
+            }
+
+            next_ledger =
+                last_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| SentinelError::RpcResponseError {
+                        code: -32603,
+                        message: "getLedgers sequence overflow while paginating".to_string(),
+                    })?;
+        }
+
+        Ok(ledgers)
     }
 
     /// Set a custom retry policy.
@@ -1139,6 +1226,8 @@ struct RpcLedgerItem {
     sequence: u32,
     #[serde(deserialize_with = "deserialize_close_time_opt")]
     ledger_close_time: Option<i64>,
+    #[serde(default)]
+    protocol_version: Option<u32>,
 }
 
 fn deserialize_close_time_opt<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
